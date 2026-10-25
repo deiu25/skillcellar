@@ -1,18 +1,24 @@
 import { chmod, mkdir, rename, writeFile } from "node:fs/promises";
 import { homedir } from "node:os";
-import { dirname, join } from "node:path";
+import { dirname, isAbsolute, join, resolve } from "node:path";
 import { readJson } from "./scan.mjs";
 
-/** Where the key and this computer's device are kept: SKILLCELLAR_CONFIG, else the platform's config folder. */
+/**
+ * Where the key and this computer's device are kept: SKILLCELLAR_CONFIG, else the platform's config
+ * folder. A relative XDG_CONFIG_HOME is ignored, as the XDG spec says.
+ */
 export function configPath(env = process.env) {
-  if (env.SKILLCELLAR_CONFIG) return env.SKILLCELLAR_CONFIG;
-  const base = process.platform === "win32" ? env.APPDATA || join(homedir(), "AppData", "Roaming") : env.XDG_CONFIG_HOME || join(homedir(), ".config");
+  if (env.SKILLCELLAR_CONFIG) return resolve(env.SKILLCELLAR_CONFIG);
+  const xdg = env.XDG_CONFIG_HOME && isAbsolute(env.XDG_CONFIG_HOME) ? env.XDG_CONFIG_HOME : null;
+  const base = process.platform === "win32" ? env.APPDATA || join(homedir(), "AppData", "Roaming") : xdg || join(homedir(), ".config");
   return join(base, "skillcellar", "config.json");
 }
 
 /** The saved login, or null before the first one. */
 export async function readConfig(path = configPath()) {
-  const config = await readJson(path);
+  const config = await readJson(path).catch((error) => {
+    throw new Error(`${error.message} Run skillcellar login to save it again.`);
+  });
   return typeof config?.site === "string" && typeof config.key === "string" && typeof config.device?.id === "string" ? config : null;
 }
 

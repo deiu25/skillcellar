@@ -1,7 +1,8 @@
-import { readFile, rm, stat } from "node:fs/promises";
+import { chmod, mkdir, readFile, rm, stat, symlink, writeFile } from "node:fs/promises";
 import { createServer } from "node:http";
 import { join } from "node:path";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { syncPayloadSchema } from "@/lib/sync/schemas";
 import { LOCK_HASH, makeComputer, run, TREE_HASH } from "./fixture.mjs";
 
 const KEY = `skc_${"a".repeat(64)}`;
@@ -19,7 +20,7 @@ function fakeSite(request, response) {
   request.on("data", (chunk) => (body += chunk));
   request.on("end", () => {
     const answer = (status, json) => response.writeHead(status, { "content-type": "application/json" }).end(JSON.stringify(json));
-    if (request.headers.authorization !== `Bearer ${KEY}`) return answer(401, { error: "This API key does not work: it was revoked, or it was never a key of this site." });
+    if (request.headers.authorization !== `Bearer ${KEY}`) return answer(401, { error: "The site refused this API key: it was revoked or mistyped, its account is suspended, or the site could not check it just now." });
     if (request.method === "GET" && request.url === "/api/v1/library") return answer(200, { account: { email: "ada@example.com" }, devices: [LAPTOP] });
     if (request.method === "POST" && request.url === "/api/v1/devices") {
       const { name } = JSON.parse(body);
@@ -41,12 +42,24 @@ beforeAll(async () => {
   site = `http://localhost:${server.address().port}`;
 });
 
+const others = [];
+
 afterAll(async () => {
   server.close();
-  await rm(computer.base, { recursive: true, force: true });
+  await Promise.all([computer.base, ...others].map((dir) => rm(dir, { recursive: true, force: true })));
 });
 
 const env = () => ({ HOME: computer.home });
+
+/** A computer of its own, for a test that changes it. */
+async function another(change) {
+  const other = await makeComputer();
+  others.push(other.base);
+  await change(other);
+  return other;
+}
+
+const notesFile = (home) => join(home, ".claude", "skills", "my-notes", "references", "a.md");
 
 describe("skillcellar sync --dry-run", () => {
   it("prints the global and the project's payloads, with no path from this computer", async () => {
@@ -86,10 +99,77 @@ describe("skillcellar sync --dry-run", () => {
     expect(stdout).not.toMatch(/"(\/|[A-Za-z]:\\)/);
   });
 
-  it("reports nothing as a project from the home folder, where ~/.claude/skills is the global one", async () => {
+  it("prints payloads the site's own schema takes as they are", async () => {
+    const { stdout } = await run(["sync", "--dry-run"], { cwd: computer.project, env: env() });
+    for (const payload of JSON.parse(stdout)) expect(syncPayloadSchema.safeParse({ ...payload, device: LAPTOP.id }).error).toBeUndefined();
+  });
+
+  it("reports nothing as a project from the home folder, where ~/.claude/skills is the global one, also through a link to it", async () => {
     const { code, stdout } = await run(["sync", "--dry-run"], { cwd: computer.home, env: env() });
     expect(code).toBe(0);
     expect(JSON.parse(stdout).map((payload) => payload.scope)).toEqual(["global"]);
+
+    const link = join(computer.base, "home-link");
+    await symlink(computer.home, link);
+    const linked = await run(["sync", "--dry-run"], { cwd: computer.home, env: { HOME: link } });
+    expect(JSON.parse(linked.stdout).map((payload) => payload.scope)).toEqual(["global"]);
+  });
+
+  it("names the project with --project, and refuses a name with no letter or digit, or one given outside a project", async () => {
+    const named = await run(["sync", "--dry-run", "--project", "Work"], { cwd: computer.project, env: env() });
+    expect(JSON.parse(named.stdout)[1].project).toEqual({ name: "Work", repo: "ada/app" });
+
+    const blank = await run(["sync", "--dry-run", "--project", "!!!"], { cwd: computer.project, env: env() });
+    expect(blank.code).toBe(2);
+    expect(blank.stderr).toContain("--project needs a letter a–z or a digit 0–9.");
+    expect((await run(["sync", "--dry-run", "--project", "Work"], { cwd: computer.home, env: env() })).code).toBe(2);
+  });
+
+  it("reads the skills CLI's lock under XDG_STATE_HOME when that is set, where the skills CLI writes it then", async () => {
+    const state = join(computer.base, "state");
+    const lock = JSON.parse(await readFile(join(computer.home, ".agents", ".skill-lock.json"), "utf8"));
+    const entry = { ...lock.skills["react:components"], skillFolderHash: "d".repeat(40) };
+    await mkdir(join(state, "skills"), { recursive: true });
+    await writeFile(join(state, "skills", ".skill-lock.json"), JSON.stringify({ ...lock, skills: { "react:components": entry } }));
+
+    const { stdout } = await run(["sync", "--dry-run"], { cwd: computer.home, env: { ...env(), XDG_STATE_HOME: state } });
+    expect(JSON.parse(stdout)[0].items.find((item) => item.name === "react-components").hash).toBe("d".repeat(40));
+  });
+
+  it("sends no hash for a folder with a file it cannot read, and stops at a file it cannot parse rather than report less", async () => {
+    const other = await another(({ home }) => chmod(notesFile(home), 0));
+    // Run as root, the file can be read after all.
+    const unreadable = await readFile(notesFile(other.home)).then(
+      () => false,
+      () => true,
+    );
+    const { code, stdout } = await run(["sync", "--dry-run"], { cwd: other.home, env: { HOME: other.home } });
+    expect(code).toBe(0);
+    const notes = JSON.parse(stdout)[0].items.find((item) => item.name === "my-notes");
+    expect(notes).toMatchObject(unreadable ? { hash: null, hashKind: null } : { hashKind: "sha256" });
+
+    await writeFile(join(other.home, ".claude", "plugins", "installed_plugins.json"), "{");
+    const broken = await run(["sync", "--dry-run"], { cwd: other.home, env: { HOME: other.home } });
+    expect(broken).toMatchObject({ code: 1, stdout: "" });
+    expect(broken.stderr).toContain("installed_plugins.json is not valid JSON.");
+  });
+
+  it("stops when the Claude Code folder is not there, rather than report nothing", async () => {
+    const { code, stderr } = await run(["sync", "--dry-run"], { cwd: computer.home, env: { ...env(), CLAUDE_CONFIG_DIR: join(computer.base, "nowhere") } });
+    expect(code).toBe(1);
+    expect(stderr).toContain("There is no Claude Code folder at");
+  });
+
+  it("prints a folder's name without the control characters in it", async () => {
+    const escape = String.fromCharCode(27);
+    const other = await another(async ({ home }) => {
+      const folder = join(home, ".claude", "skills", `odd${escape}[2Jname`);
+      await mkdir(folder, { recursive: true });
+      await writeFile(join(folder, "SKILL.md"), "---\nname: odd\n---\n");
+    });
+    const { stderr } = await run(["sync", "--dry-run"], { cwd: other.home, env: { HOME: other.home } });
+    expect(stderr).toContain("odd[2Jname");
+    expect(stderr).not.toContain(escape);
   });
 });
 
@@ -124,12 +204,26 @@ describe("skillcellar login and sync", () => {
   it("stops at a key the site refuses, and says what to do", async () => {
     const { code, stderr } = await run(["login", "--site", site, "--device", "Laptop"], { cwd: computer.home, env: { ...env(), SKILLCELLAR_API_KEY: REVOKED } });
     expect(code).toBe(1);
-    expect(stderr).toContain("This API key does not work");
+    expect(stderr).toContain("The site refused this API key");
     expect(stderr).toContain("run skillcellar login again");
   });
 
   it("refuses a site that is not https, and a device it cannot choose without a terminal", async () => {
     expect((await run(["login", "--site", "http://example.com"], { cwd: computer.home, env: env(), input: `${KEY}\n` })).code).toBe(2);
     expect((await run(["login", "--site", site], { cwd: computer.home, env: env(), input: `${KEY}\n` })).stderr).toContain("--device <name>");
+  });
+
+  it("sends the key nowhere when the saved login is broken or names a site that is not https", async () => {
+    received.length = 0;
+    const config = join(computer.base, "odd-config.json");
+    const withConfig = { ...env(), SKILLCELLAR_CONFIG: config };
+    await writeFile(config, "{");
+    expect((await run(["sync"], { cwd: computer.home, env: withConfig })).stderr).toContain("Run skillcellar login to save it again.");
+
+    await writeFile(config, JSON.stringify({ site: "http://example.com", key: KEY, device: LAPTOP }));
+    const plain = await run(["sync"], { cwd: computer.home, env: withConfig });
+    expect(plain.code).toBe(1);
+    expect(plain.stderr).toContain("The saved site, http://example.com, is not an https address.");
+    expect(received).toEqual([]);
   });
 });

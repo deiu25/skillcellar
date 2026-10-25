@@ -1,6 +1,6 @@
 import { execFile } from "node:child_process";
-import { stat } from "node:fs/promises";
-import { basename, dirname, join, relative, resolve } from "node:path";
+import { realpath, stat } from "node:fs/promises";
+import { basename, dirname, isAbsolute, join, relative, resolve } from "node:path";
 
 /** The folder holding the nearest .git above `cwd`, or null. */
 async function gitRoot(cwd) {
@@ -10,25 +10,37 @@ async function gitRoot(cwd) {
   }
 }
 
-/** The address of a checkout's `origin` remote, read by git itself, so worktrees and includes work; null without one. */
+/**
+ * The address of a checkout's `origin` remote, read by git itself, so worktrees and includes work;
+ * null without one. On Windows git is looked up on PATH only, never in the checkout.
+ */
 function originUrl(root) {
   return new Promise((done) => {
-    execFile("git", ["-C", root, "config", "--get", "remote.origin.url"], { timeout: 5000 }, (error, stdout) => done(error ? null : stdout.trim() || null));
+    execFile(
+      "git",
+      ["-C", root, "config", "--get", "remote.origin.url"],
+      { timeout: 5000, env: { ...process.env, NoDefaultCurrentDirectoryInExePath: "1" } },
+      (error, stdout) => done(error ? null : stdout.trim() || null),
+    );
   });
 }
 
 /**
- * A remote's last two path segments, `owner/repo`, from an https, ssh or scp-style address, and
- * whether it is a GitHub repository. Credentials in an https remote are never read.
+ * A remote's last two path segments, `owner/repo`, and whether it is a GitHub repository: from an
+ * https, ssh or git address, or an scp-style user@host:path whose host has a dot. Anything else, a
+ * path on disk or a file: address included, names nothing. Credentials are never read.
  */
 export function remoteName(url) {
-  const match = /^(?:[a-z+]+:\/\/)?(?:[^@/]+@)?([^/:]+)[:/](.+?)(?:\.git)?\/?$/i.exec(url ?? "");
-  if (!match) return null;
-  const segments = match[2].split("/").filter(Boolean);
-  if (segments.length < 2) return null;
-  const name = segments.slice(-2).join("/");
-  if (!/^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/.test(name)) return null;
-  const github = /^(www\.)?github\.com$/i.test(match[1]) && segments.length === 2;
+  const text = url ?? "";
+  const scheme = /^(?:https?|ssh|git):\/\/(?:[^@/]+@)?([^/:]+)(?::\d+)?\/(.+)$/i.exec(text);
+  const scp = /^[^@/\s:]+@([^/:\s]+\.[^/:\s]+):(?!\/)(.+)$/.exec(text);
+  const [, host, path] = scheme ?? scp ?? [];
+  if (!host || !path) return null;
+  const segments = path.replace(/\/+$/, "").replace(/\.git$/, "").split("/").filter(Boolean);
+  const last = segments.slice(-2);
+  if (last.length < 2 || last.some((segment) => !/^[A-Za-z0-9_.-]+$/.test(segment) || segment === "." || segment === "..")) return null;
+  const name = last.join("/");
+  const github = /^(www\.)?github\.com$/i.test(host) && segments.length === 2;
   return { name, repo: github ? name.toLowerCase() : null };
 }
 
@@ -38,9 +50,12 @@ export function remoteName(url) {
  * The project is named by its git remote's owner/repo, else by its folder; `named` overrides both.
  */
 export async function findProject(cwd, home, named) {
-  const root = (await gitRoot(cwd)) ?? resolve(cwd);
-  const fromHome = relative(root, resolve(home));
-  if (fromHome === "" || !fromHome.startsWith("..")) return null;
+  const real = (path) => realpath(path).catch(() => resolve(path));
+  const start = await real(cwd);
+  const root = (await gitRoot(start)) ?? start;
+  // On another drive, relative() answers with an absolute path: that folder is outside home too.
+  const fromHome = relative(root, await real(home));
+  if (fromHome === "" || (!fromHome.startsWith("..") && !isAbsolute(fromHome))) return null;
   const remote = remoteName(await originUrl(root));
   return { root, name: named ?? remote?.name ?? basename(root), repo: remote?.repo ?? null };
 }

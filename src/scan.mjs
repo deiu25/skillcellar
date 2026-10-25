@@ -8,18 +8,30 @@ const NAME_RE = /^[A-Za-z0-9][A-Za-z0-9._@+-]{0,127}$/;
 const VERSION_RE = /^[A-Za-z0-9][A-Za-z0-9._+-]{0,63}$/;
 const SEGMENT_RE = /^[A-Za-z0-9._-]+$/;
 const GITHUB_NAME_RE = /^[A-Za-z0-9_.-]{1,100}$/;
+// An address an install prompt can print as it is.
+const SAFE_URL_RE = /^https:\/\/[A-Za-z0-9._~:/%+-]+$/;
 const SOURCE_MAX = 200;
 const PATH_MAX = 200;
 
 /** Folders under a skills directory that Claude Code does not load as skills. */
 const SKIPPED_FOLDERS = new Set(["learned", "synced"]);
 
-/** Parsed JSON, or null when the file is missing or unreadable. */
+/**
+ * Parsed JSON, or null when the file does not exist. A file that exists but cannot be read stops
+ * the sync: reported as empty, it would remove what the last sync reported.
+ */
 export async function readJson(path) {
+  let text;
   try {
-    return JSON.parse(await readFile(path, "utf8"));
+    text = await readFile(path, "utf8");
+  } catch (error) {
+    if (error?.code === "ENOENT") return null;
+    throw new Error(`Could not read ${path}: ${error?.code ?? error}.`);
+  }
+  try {
+    return JSON.parse(text);
   } catch {
-    return null;
+    throw new Error(`${path} is not valid JSON.`);
   }
 }
 
@@ -34,8 +46,9 @@ export async function skillFolders(dir) {
   let entries;
   try {
     entries = await readdir(dir, { withFileTypes: true });
-  } catch {
-    return [];
+  } catch (error) {
+    if (error?.code === "ENOENT") return [];
+    throw new Error(`Could not read ${dir}: ${error?.code ?? error}.`);
   }
   const folders = [];
   for (const entry of entries) {
@@ -68,7 +81,10 @@ function lockFolder(entry) {
   return folder && folder.length <= PATH_MAX && segments.every((s) => SEGMENT_RE.test(s) && s !== "." && s !== "..") ? folder : null;
 }
 
-/** An https address with no credentials, query or fragment, as the site keeps it; null for a path on disk or anything else. */
+/**
+ * An https address with no credentials, query or fragment, which an install prompt can print as it
+ * is, as the site keeps it; null for a path on disk or anything else.
+ */
 function httpsSource(value) {
   if (typeof value !== "string") return null;
   let url;
@@ -82,7 +98,7 @@ function httpsSource(value) {
     const [owner, repo, ...rest] = url.pathname.split("/").filter(Boolean);
     return rest.length || !owner || !repo ? null : githubRepository(owner, repo.replace(/\.git$/, ""));
   }
-  return url.href.length <= SOURCE_MAX ? url.href : null;
+  return url.href.length <= SOURCE_MAX && SAFE_URL_RE.test(url.href) ? url.href : null;
 }
 
 /** Where a marketplace in known_marketplaces.json comes from; a marketplace of local folders has no address to send. */
@@ -122,7 +138,8 @@ async function skillItem(folder, locked, lockHashKind) {
   if (source && typeof lockHash === "string" && /^[0-9a-f]+$/.test(lockHash) && lockHash.length === (lockHashKind === "git-tree" ? 40 : 64)) {
     return { kind: "skill", name: folder.name, source, skillPath: lockFolder(entry), hash: lockHash, hashKind: lockHashKind, version: null };
   }
-  const hash = await folderHash(folder.path);
+  // A file that cannot be read, or vanished meanwhile, costs only this folder its hash.
+  const hash = await folderHash(folder.path).catch(() => null);
   return { kind: "skill", name: folder.name, source, skillPath: source ? lockFolder(entry) : null, hash, hashKind: hash ? "sha256" : null, version: null };
 }
 
@@ -182,10 +199,17 @@ async function pluginItems(claudeDir, projectRoot, skipped) {
   return items.sort(byName);
 }
 
-/** What is installed for every project on this computer: ~/.claude/skills, with ~/.agents/.skill-lock.json, and the user's plugins. */
+/**
+ * Where `npx skills` keeps its global lock: under XDG_STATE_HOME when that is set, else in
+ * ~/.agents, as the skills CLI 1.7.2 source chooses.
+ */
+export const globalLockPath = (home, env = process.env) =>
+  env.XDG_STATE_HOME ? join(env.XDG_STATE_HOME, "skills", ".skill-lock.json") : join(home, ".agents", ".skill-lock.json");
+
+/** What is installed for every project on this computer: ~/.claude/skills, with the skills CLI's lock, and the user's plugins. */
 export async function scanGlobal({ home, claudeDir }) {
   const skipped = [];
-  const lock = await readJson(join(home, ".agents", ".skill-lock.json"));
+  const lock = await readJson(globalLockPath(home));
   const skills = await skillItems(join(claudeDir, "skills"), lock, "git-tree", skipped);
   return { items: [...skills, ...(await pluginItems(claudeDir, null, skipped))], skipped };
 }

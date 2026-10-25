@@ -1,4 +1,4 @@
-import { readFile } from "node:fs/promises";
+import { readFile, stat } from "node:fs/promises";
 import { homedir, hostname } from "node:os";
 import { join } from "node:path";
 import { parseArgs } from "node:util";
@@ -23,7 +23,7 @@ Usage:
       --dry-run         print what would be sent, and send nothing
 
 login reads the key from SKILLCELLAR_API_KEY when it is set, else from the terminal or the first
-line piped in. The key and the device are kept in ${configPath()}, which only you can read.`;
+line piped in. The key and the device are kept in ${configPath()}, written with mode 0600.`;
 
 /** A mistake in how the command was called: printed with the usage, exit code 2. */
 class UsageError extends Error {}
@@ -63,14 +63,14 @@ async function chooseDevice(site, key, devices, print) {
   }
   if (choice <= devices.length) return devices[choice - 1];
   // The computer's name is sent only when the user takes it.
-  const suggested = hostname();
+  const suggested = plain(hostname());
   const name = (await ask(`Name this computer (Enter for "${suggested}"): `)) || suggested;
   return (await call(site, key, "POST", "/api/v1/devices", { name }, VERSION)).device;
 }
 
 async function login(flags, print) {
   const site = siteOrigin(flags.site ?? process.env.SKILLCELLAR_URL ?? DEFAULT_SITE);
-  if (!site) throw new UsageError("--site must be an https address, such as https://skillcellar.com.");
+  if (!site) throw new UsageError("--site must be an https address, such as https://skillcellar.com, or http on this computer for development.");
   const key = process.env.SKILLCELLAR_API_KEY?.trim() || (interactive() ? await askSecret(`API key (create one at ${site}/dashboard/keys): `) : await firstLine());
   if (!/^[A-Za-z0-9_]{1,200}$/.test(key)) throw new Error(`That is not an API key. Create one at ${site}/dashboard/keys.`);
   const library = await call(site, key, "GET", "/api/v1/library", undefined, VERSION);
@@ -99,10 +99,16 @@ function summary(payload, result, deviceName) {
 
 async function sync(flags, print, warn) {
   const home = homedir();
-  const claudeDir = process.env.CLAUDE_CONFIG_DIR || join(home, ".claude");
+  const claudeDir = process.env.CLAUDE_CONFIG_DIR?.trim() || join(home, ".claude");
   const dryRun = flags["dry-run"] === true;
   const config = await readConfig();
   if (!config && !dryRun) throw new Error("Run skillcellar login first.");
+  const site = config ? siteOrigin(config.site) : null;
+  if (config && !site) throw new Error(`The saved site, ${config.site}, is not an https address. Run skillcellar login again.`);
+  // Read from the wrong folder, a sync would report nothing and remove what the last one reported.
+  if (!(await stat(claudeDir).catch(() => null))?.isDirectory()) {
+    throw new Error(`There is no Claude Code folder at ${claudeDir}. Set CLAUDE_CONFIG_DIR to the one Claude Code uses.`);
+  }
 
   const device = config?.device.id ?? null;
   const global = await scanGlobal({ home, claudeDir });
@@ -110,12 +116,23 @@ async function sync(flags, print, warn) {
   const skipped = [...global.skipped];
   const project = await findProject(process.cwd(), home, flags.project);
   if (flags.project !== undefined && !project) throw new UsageError("Run sync --project inside the project's folder, not in your home folder.");
+  if (project && !/[A-Za-z0-9]/.test(project.name)) {
+    throw new UsageError(
+      flags.project !== undefined
+        ? "--project needs a letter a–z or a digit 0–9."
+        : `${project.name} has no letter a–z or digit 0–9 to name this project by. Name it with --project <name>.`,
+    );
+  }
   if (project) {
     const scanned = await scanProject({ root: project.root, claudeDir });
     payloads.push({ device, scope: "project", project: { name: project.name, repo: project.repo }, items: scanned.items });
     skipped.push(...scanned.skipped);
   }
-  if (skipped.length) warn(`Not reported, because the site takes only letters, digits and . _ @ + - in a name: ${skipped.join(", ")}.`);
+  if (skipped.length) {
+    warn(
+      `Not reported, because a name may hold only up to 128 letters, digits and . _ @ + -, starting with a letter or digit, and a plugin's must read <plugin>@<marketplace>: ${skipped.join(", ")}.`,
+    );
+  }
 
   if (dryRun) {
     if (!device) warn("Not signed in: the device is filled in once you run skillcellar login.");
@@ -123,13 +140,27 @@ async function sync(flags, print, warn) {
     return;
   }
   for (const payload of payloads) {
-    const result = await call(config.site, config.key, "POST", "/api/v1/sync", payload, VERSION);
+    const result = await call(site, config.key, "POST", "/api/v1/sync", payload, VERSION);
     print(summary(payload, result, config.device.name));
   }
 }
 
+/**
+ * Text as the terminal gets it: without control characters, which a site's answer or a folder's
+ * name could use to move the cursor or recolour what follows. Line breaks and tabs stay.
+ */
+const plain = (text) =>
+  Array.from(String(text))
+    .filter((char) => {
+      const code = char.codePointAt(0);
+      return code === 9 || code === 10 || (code >= 32 && code !== 127 && (code < 128 || code >= 160));
+    })
+    .join("");
+
 /** Runs one command; the exit code: 0 done, 1 failed, 2 called wrongly. */
-export async function main(argv, print = console.log, warn = console.error) {
+export async function main(argv, toOut = console.log, toErr = console.error) {
+  const print = (text) => toOut(plain(text));
+  const warn = (text) => toErr(plain(text));
   let parsed;
   try {
     parsed = parseArgs({
@@ -169,7 +200,7 @@ export async function main(argv, print = console.log, warn = console.error) {
       warn(`skillcellar: ${error.message}\n\n${help()}`);
       return 2;
     }
-    const hint = error instanceof ApiError && error.status === 401 ? " Create a key at the site's /dashboard/keys and run skillcellar login again." : "";
+    const hint = error instanceof ApiError && error.status === 401 ? " If you revoked it or reset your password, create a key at the site's /dashboard/keys and run skillcellar login again." : "";
     warn(`skillcellar: ${error.message}${hint}`);
     return 1;
   }

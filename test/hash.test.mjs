@@ -35,6 +35,13 @@ describe("remoteName", () => {
     expect(remoteName("https://token:x@github.com/ada/app")).toEqual({ name: "ada/app", repo: "ada/app" });
     expect(remoteName("https://gitlab.com/group/sub/app.git")).toEqual({ name: "sub/app", repo: null });
     expect(remoteName("ssh://git@github.com/ada/app.git")).toEqual({ name: "ada/app", repo: "ada/app" });
+    expect(remoteName("https://github.com/ada/app/")).toEqual({ name: "ada/app", repo: "ada/app" });
     for (const remote of [null, "", "/srv/git/app.git", "../app.git", "https://github.com/ada"]) expect(remoteName(remote)).toBeNull();
+  });
+
+  it("names nothing from a path on disk, a file: address, an ssh alias or a remote that climbs out", () => {
+    for (const remote of ["../work/app", "../../work/app.git", "file:///srv/git/ada/app.git", "C:/repos/ada/app", "gh:ada/app", "git@gh:ada/app.git", "https://example.com/../.."]) {
+      expect(remoteName(remote)).toBeNull();
+    }
   });
 });
