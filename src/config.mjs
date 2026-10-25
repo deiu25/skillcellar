@@ -1,0 +1,29 @@
+import { chmod, mkdir, rename, writeFile } from "node:fs/promises";
+import { homedir } from "node:os";
+import { dirname, join } from "node:path";
+import { readJson } from "./scan.mjs";
+
+/** Where the key and this computer's device are kept: SKILLCELLAR_CONFIG, else the platform's config folder. */
+export function configPath(env = process.env) {
+  if (env.SKILLCELLAR_CONFIG) return env.SKILLCELLAR_CONFIG;
+  const base = process.platform === "win32" ? env.APPDATA || join(homedir(), "AppData", "Roaming") : env.XDG_CONFIG_HOME || join(homedir(), ".config");
+  return join(base, "skillcellar", "config.json");
+}
+
+/** The saved login, or null before the first one. */
+export async function readConfig(path = configPath()) {
+  const config = await readJson(path);
+  return typeof config?.site === "string" && typeof config.key === "string" && typeof config.device?.id === "string" ? config : null;
+}
+
+/**
+ * Saves the login readable by its owner only (mode 0600, in a 0700 folder): written to a new file
+ * first, then moved over the old one, so the key never sits in a file anyone else can read.
+ */
+export async function writeConfig(config, path = configPath()) {
+  await mkdir(dirname(path), { recursive: true, mode: 0o700 });
+  const next = `${path}.${process.pid}.tmp`;
+  await writeFile(next, `${JSON.stringify(config, null, 2)}\n`, { mode: 0o600, flag: "wx" });
+  await chmod(next, 0o600);
+  await rename(next, path);
+}

@@ -1,0 +1,19 @@
+{
+  "name": "skillcellar",
+  "version": "0.1.0",
+  "description": "Sync the Claude Code skills and plugins installed on this computer to your SkillCellar library.",
+  "private": true,
+  "type": "module",
+  "bin": {
+    "skillcellar": "bin/skillcellar.mjs"
+  },
+  "files": [
+    "bin",
+    "src"
+  ],
+  "engines": {
+    "node": ">=20"
+  },
+  "homepage": "https://skillcellar.com",
+  "license": "UNLICENSED"
+}
