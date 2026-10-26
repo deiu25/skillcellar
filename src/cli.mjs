@@ -4,12 +4,17 @@ import { join } from "node:path";
 import { parseArgs } from "node:util";
 import { ApiError, call } from "./api.mjs";
 import { configPath, readConfig, writeConfig } from "./config.mjs";
+import { findProjects } from "./places.mjs";
 import { findProject } from "./project.mjs";
 import { ask, askSecret, firstLine, interactive } from "./prompt.mjs";
-import { scanGlobal, scanProject } from "./scan.mjs";
+import { readJson, scanGlobal, scanProject } from "./scan.mjs";
 
 const DEFAULT_SITE = "https://skillcellar.com";
 const VERSION = JSON.parse(await readFile(new URL("../package.json", import.meta.url), "utf8")).version;
+// One sync takes the global place and up to this many projects, and this many items in all: the
+// site's SYNC_PLACES_MAX less one, and its SYNC_ITEMS_TOTAL_MAX.
+const PROJECTS_PER_SYNC = 299;
+const ITEMS_PER_SYNC = 5000;
 
 const help = () => `skillcellar ${VERSION}: keeps your SkillCellar library's list of what this computer has installed.
 
@@ -18,8 +23,9 @@ Usage:
       Sign in with an API key from <site>/dashboard/keys, and choose which of your devices this
       computer is, or name a new one.
   skillcellar sync [--project <name>] [--dry-run]
-      Report the skills and plugins installed globally and, inside a project's folder, in that project.
-      --project <name>  name the project, instead of its git remote's owner/repo or its folder
+      Report what this computer has, globally and in every project Claude Code knows: skills,
+      plugins, MCP servers, memory files and agents, by name and hash, in one request.
+      --project <name>  report only the project you are in, under this name
       --dry-run         print what would be sent, and send nothing
 
 login reads the key from SKILLCELLAR_API_KEY when it is set, else from the terminal or the first
@@ -80,22 +86,39 @@ async function login(flags, print) {
   print(`Signed in to ${new URL(site).host}${who}. This computer syncs as ${device.name}.`);
 }
 
-const plural = (n, word) => `${n} ${word}${n === 1 ? "" : "s"}`;
+const plural = (n, word, words = `${word}s`) => `${n} ${n === 1 ? word : words}`;
 
-/** One line on what a sync of one place reported and changed. */
+const KINDS = [
+  ["skill", "skill"],
+  ["plugin", "plugin"],
+  ["mcp", "MCP server"],
+  ["memory", "memory file"],
+  ["agent", "agent"],
+];
+
+/** One line on what a sync reported and changed. */
 function summary(payload, result, deviceName) {
-  const where = payload.scope === "global" ? `Globally on ${deviceName}` : `In ${result.project ?? payload.project.name} on ${deviceName}`;
-  if (payload.scope === "project" && result.project === null) return `${where}: nothing installed.`;
-  const skills = payload.items.filter((item) => item.kind === "skill").length;
-  const changes = [result.added && `${result.added} new`, result.removed && `${result.removed} no longer installed`].filter(Boolean);
+  const items = payload.places.flatMap((place) => place.items);
+  const counts = KINDS.flatMap(([kind, word]) => {
+    const n = items.filter((item) => item.kind === kind).length;
+    return n ? [plural(n, word)] : [];
+  });
+  const projects = payload.complete ? plural(result.projects.length, "project") : (result.projects[0] ?? "no project");
+  const changes = [result.added && `${result.added} new`, result.removed && `${result.removed} no longer there`].filter(Boolean);
   const manual =
     result.skipped === 1
       ? " 1 was marked by hand already; that mark stays as it is."
       : result.skipped
         ? ` ${result.skipped} were marked by hand already; those marks stay as they are.`
         : "";
-  return `${where}: ${plural(skills, "skill")} and ${plural(payload.items.length - skills, "plugin")}${changes.length ? ` (${changes.join(", ")})` : ""}.${manual}`;
+  return `Synced ${deviceName}, globally and in ${projects}: ${counts.join(", ") || "nothing installed"}${changes.length ? ` (${changes.join(", ")})` : ""}.${manual}`;
 }
+
+/**
+ * Where Claude Code keeps its user settings, MCP servers and the projects it knows: ~/.claude.json,
+ * or .claude.json in CLAUDE_CONFIG_DIR when that is set.
+ */
+const claudeJsonPath = (home) => (process.env.CLAUDE_CONFIG_DIR?.trim() ? join(process.env.CLAUDE_CONFIG_DIR.trim(), ".claude.json") : join(home, ".claude.json"));
 
 async function sync(flags, print, warn) {
   const home = homedir();
@@ -110,39 +133,66 @@ async function sync(flags, print, warn) {
     throw new Error(`There is no Claude Code folder at ${claudeDir}. Set CLAUDE_CONFIG_DIR to the one Claude Code uses.`);
   }
 
-  const device = config?.device.id ?? null;
-  const global = await scanGlobal({ home, claudeDir });
-  const payloads = [{ device, scope: "global", project: null, items: global.items }];
+  const claudeJson = (await readJson(claudeJsonPath(home))) ?? {};
+  const cwd = process.cwd();
+  const complete = flags.project === undefined;
+  let projects = await findProjects({ home, claudeDir, claudeJson, cwd });
+  if (!complete) {
+    const here = await findProject(cwd, home);
+    if (!here) throw new UsageError("Run sync --project inside the project's folder, not in your home folder.");
+    if (!/[A-Za-z0-9]/.test(flags.project)) throw new UsageError("--project needs a letter a–z or a digit 0–9.");
+    // Every checkout of the same repository is one project on the site, so all of them go together.
+    const identity = (project) => project.repo ?? project.name.toLowerCase();
+    const same = projects.filter((known) => known.root === here.root || (here.remote && known.remote && identity(known) === identity(here)));
+    projects = (same.length ? same : [{ ...here, folders: new Set([cwd]) }]).map((known) => ({ ...known, name: flags.project }));
+  }
+
+  const global = await scanGlobal({ home, claudeDir, claudeJson });
   const skipped = [...global.skipped];
-  const project = await findProject(process.cwd(), home, flags.project);
-  if (flags.project !== undefined && !project) throw new UsageError("Run sync --project inside the project's folder, not in your home folder.");
-  if (project && !/[A-Za-z0-9]/.test(project.name)) {
-    throw new UsageError(
-      flags.project !== undefined
-        ? "--project needs a letter a–z or a digit 0–9."
-        : `${project.name} has no letter a–z or digit 0–9 to name this project by. Name it with --project <name>.`,
-    );
-  }
-  if (project) {
-    const scanned = await scanProject({ root: project.root, claudeDir });
-    payloads.push({ device, scope: "project", project: { name: project.name, repo: project.repo }, items: scanned.items });
+  const places = [];
+  for (const project of projects) {
+    if (!/[A-Za-z0-9]/.test(project.name)) {
+      warn(`Not reported: ${project.name} has no letter a–z or digit 0–9 to name its project by. Sync it from its folder with --project <name>.`);
+      continue;
+    }
+    let scanned;
+    try {
+      scanned = await scanProject({ root: project.root, folders: [...project.folders], claudeDir, claudeJson });
+    } catch (error) {
+      // One project's broken file stops only that project in a sync of the whole computer.
+      if (!complete) throw error;
+      warn(`Not reported: ${project.name}, because ${error.message} The site drops what it had there until it can be read.`);
+      continue;
+    }
     skipped.push(...scanned.skipped);
+    // A complete sync replaces every place on the device, so a project with nothing in it needs no place.
+    if (complete && !scanned.items.length) continue;
+    places.push({ scope: "project", project: { name: project.name, repo: project.repo, remote: project.remote }, items: scanned.items });
   }
+  if (places.length > PROJECTS_PER_SYNC) {
+    throw new Error(`This computer has ${places.length} projects with something in them, and one sync takes ${PROJECTS_PER_SYNC}. Sync each one you need from its folder with --project <name>.`);
+  }
+  places.sort((a, b) => (a.project.name < b.project.name ? -1 : a.project.name > b.project.name ? 1 : 0));
   if (skipped.length) {
     warn(
-      `Not reported, because a name may hold only up to 128 letters, digits and . _ @ + -, starting with a letter or digit, and a plugin's must read <plugin>@<marketplace>: ${skipped.join(", ")}.`,
+      `Not reported, because its name cannot be sent as it is (up to 128 letters, digits and . _ @ + -, starting with a letter or digit; a plugin's reads <plugin>@<marketplace>) or its MCP transport is not stdio, http or sse: ${skipped.join(", ")}.`,
     );
   }
 
+  const device = config?.device.id ?? null;
+  const payload = { device, complete, places: [{ scope: "global", project: null, items: global.items }, ...places] };
+  const items = payload.places.reduce((total, place) => total + place.items.length, 0);
+  if (items > ITEMS_PER_SYNC) {
+    throw new Error(`This computer has ${items} items, and one sync takes ${ITEMS_PER_SYNC}. Sync the projects you need from their folders with --project <name>.`);
+  }
   if (dryRun) {
     if (!device) warn("Not signed in: the device is filled in once you run skillcellar login.");
-    print(JSON.stringify(payloads, null, 2));
+    print(JSON.stringify(payload, null, 2));
     return;
   }
-  for (const payload of payloads) {
-    const result = await call(site, config.key, "POST", "/api/v1/sync", payload, VERSION);
-    print(summary(payload, result, config.device.name));
-  }
+  const result = await call(site, config.key, "POST", "/api/v1/sync", payload, VERSION);
+  print(summary(payload, result, config.device.name));
+  for (const note of Array.isArray(result.left) ? result.left : []) warn(`Left out ${note}`);
 }
 
 /**

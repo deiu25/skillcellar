@@ -45,9 +45,10 @@ export function remoteName(url) {
 }
 
 /**
- * The project the current folder is part of: its git checkout, or the folder itself. The home
- * folder and the folders above it are never a project, since ~/.claude/skills is the global one.
- * The project is named by its git remote's owner/repo, else by its folder; `named` overrides both.
+ * The project a folder is part of: its git checkout, or the folder itself. The home folder and
+ * the folders above it are never a project, since ~/.claude/skills is the global one. The project
+ * is named by its git remote's owner/repo, else by its folder; `named` overrides both. One with no
+ * remote belongs to this computer alone.
  */
 export async function findProject(cwd, home, named) {
   const real = (path) => realpath(path).catch(() => resolve(path));
@@ -57,5 +58,5 @@ export async function findProject(cwd, home, named) {
   const fromHome = relative(root, await real(home));
   if (fromHome === "" || (!fromHome.startsWith("..") && !isAbsolute(fromHome))) return null;
   const remote = remoteName(await originUrl(root));
-  return { root, name: named ?? remote?.name ?? basename(root), repo: remote?.repo ?? null };
+  return { root, name: named ?? remote?.name ?? basename(root), repo: remote?.repo ?? null, remote: remote !== null };
 }

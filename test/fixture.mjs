@@ -85,8 +85,60 @@ export async function makeComputer() {
       skills: { neon: { source: "neondatabase/agent-skills", sourceType: "github", skillPath: "skills/neon/SKILL.md", computedHash: LOCK_HASH } },
     }),
   );
-  return { base, home, project };
+
+  // Memory and agents, globally and in the project, each holding text the sync must never send.
+  const claude = join(home, ".claude");
+  await file(join(claude, "CLAUDE.md"), `# Mine\n${PLANTED.content}\n`);
+  await file(join(claude, "rules", "common", "testing.md"), `${PLANTED.content}\n`);
+  await file(join(claude, "agents", "reviewer.md"), `---\nname: reviewer\n---\n${PLANTED.content}\n`);
+  await file(join(claude, "agents", "team", "lead.md"), "---\nname: lead\n---\n");
+  await file(join(project, "CLAUDE.md"), `${PLANTED.content}\n`);
+  await file(join(project, "AGENTS.md"), "# Agents\n");
+  await file(join(project, ".claude", "rules", "api.md"), "# API\n");
+  await file(join(project, ".claude", "agents", "migrator.md"), "---\nname: migrator\n---\n");
+  await file(join(claude, "projects", sessionName(project), "memory", "MEMORY.md"), `${PLANTED.content}\n`);
+
+  // A folder with no git remote, known to Claude Code only by a session's transcript, and one gone since.
+  const notes = join(base, "work", "notes");
+  await file(join(notes, "CLAUDE.md"), "# Notes\n");
+  await file(join(claude, "projects", sessionName(notes), "s1.jsonl"), `${JSON.stringify({ type: "user", cwd: notes, message: PLANTED.content })}\n`);
+
+  // MCP servers in each of Claude Code's three places, with secrets in every field that may hold one.
+  const secretServers = {
+    docs: { type: "stdio", command: "/usr/local/bin/npx", args: ["-y", "@upstash/context7-mcp@latest", `--api-key=${PLANTED.arg}`], env: { CONTEXT7_KEY: PLANTED.env } },
+    vercel: { type: "http", url: `https://user:${PLANTED.password}@mcp.vercel.com/mcp?token=${PLANTED.query}`, headers: { Authorization: `Bearer ${PLANTED.header}` } },
+    zapier: { type: "sse", url: `https://actions.zapier.com/mcp/${PLANTED.path}/sse` },
+    local: { command: "node", args: [join(home, "servers", "local.js")] },
+    socket: { type: "ws", url: "wss://example.com/mcp" },
+  };
+  await file(
+    join(home, ".claude.json"),
+    JSON.stringify({
+      mcpServers: secretServers,
+      projects: {
+        [home]: { mcpServers: {} },
+        [project]: { mcpServers: { figma: { type: "http", url: "http://127.0.0.1:3845/mcp" } } },
+        [join(base, "work", "gone")]: { mcpServers: {} },
+      },
+    }),
+  );
+  await file(join(project, ".mcp.json"), JSON.stringify({ mcpServers: { db: { command: "uvx", args: ["--from", "git+https://example.com/x", "mcp-server-postgres"], env: { PGPASSWORD: PLANTED.env } } } }));
+  return { base, home, project, notes };
 }
+
+/** Values planted in a made-up computer's files and MCP servers, none of which a sync may send. */
+export const PLANTED = {
+  content: "PLANTED-FILE-CONTENT",
+  env: "PLANTED-ENV-VALUE",
+  header: "PLANTED-HEADER-VALUE",
+  arg: "PLANTED-ARGUMENT",
+  query: "PLANTED-QUERY",
+  password: "PLANTED-PASSWORD",
+  path: "plantedPathKey0123456789",
+};
+
+/** The folder name Claude Code keeps a folder's sessions under. */
+export const sessionName = (path) => path.replace(/[^A-Za-z0-9]/g, "-");
 
 /** Runs the CLI as a user would, in `cwd`, with only the environment given (and PATH, for git). */
 export function run(args, { cwd, env, input }) {

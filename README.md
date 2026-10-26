@@ -1,24 +1,40 @@
 # skillcellar
 
-Keeps your [SkillCellar](https://skillcellar.com) library's list of what a computer has installed: the Claude Code skills and plugins, globally and in each project. Node 20 or later, no dependencies.
+Keeps your [SkillCellar](https://skillcellar.com) library's list of what a computer has for Claude Code, globally and in every project: skills, plugins, MCP servers, memory files and agents, by name and hash. Node 20 or later, no dependencies.
 
 1. Create an API key at https://skillcellar.com/dashboard/keys, one per computer.
 2. `skillcellar login`: paste the key, then choose which of your devices this computer is, or name a new one. `--device <name>` chooses without asking.
-3. `skillcellar sync`: reports what is installed globally and, inside a project's folder, in that project. Each sync replaces what the last one reported in that place; marks you made by hand on the site stay. `--project <name>` names the project, and `--dry-run` prints what would be sent and sends nothing.
+3. `skillcellar sync`: reports the whole computer in one request: what it has globally, then every project Claude Code knows. Each sync replaces what the last one reported from this computer, so a project you deleted, or one Claude Code no longer lists, leaves this computer's list on the site, and the site once no computer has anything in it; marks you once made by hand on the site stay. `--project <name>`, run inside a project's folder, reports only that project (every checkout of it Claude Code knows) and global, under that name, and leaves the others as they are. `--dry-run` prints what would be sent and sends nothing.
 
 Until it is published on npm, run it from this repository: `node cli/bin/skillcellar.mjs <command>`.
 
 ## What it reads
 
-- `~/.claude/skills`: each folder with a SKILL.md, skipping `learned`, `synced`, hidden and `*-workspace` folders, and skills nested deeper; and the lock where `npx skills` records each skill's repository, folder and hash: `$XDG_STATE_HOME/skills/.skill-lock.json` when that variable is set, else `~/.agents/.skill-lock.json`.
-- `~/.claude/plugins/installed_plugins.json` and `known_marketplaces.json`: the plugins Claude Code lists as installed, and their marketplaces.
-- In a project: its `.claude/skills`, its `skills-lock.json` and the plugins installed there. The project is your git checkout, or the folder you are in; your home folder never is one.
+Globally, in `~/.claude`:
 
-`CLAUDE_CONFIG_DIR`, when set, is read in place of `~/.claude`. A sync stops, sending nothing, when that folder is missing, or when a skills folder, a lock or a plugin list is there but cannot be read or parsed, rather than report less than is installed.
+- `skills`: each folder with a SKILL.md, skipping `learned`, `synced`, hidden and `*-workspace` folders, and skills nested deeper; and the lock where `npx skills` records each skill's repository, folder and hash: `$XDG_STATE_HOME/skills/.skill-lock.json` when that variable is set, else `~/.agents/.skill-lock.json`.
+- `plugins/installed_plugins.json` and `known_marketplaces.json`: the plugins Claude Code lists as installed, and their marketplaces.
+- `CLAUDE.md`, `rules/**/*.md` and `agents/**/*.md`.
+- `~/.claude.json`: your MCP servers (`mcpServers`), and the projects Claude Code knows (`projects`), with their own MCP servers.
+
+The projects are the folders `~/.claude.json` lists and the folders the sessions in `~/.claude/projects/*` ran in, each counted once per git checkout. Folders that are gone, your home folder and Claude Code's own folder are skipped; the folder you run `sync` in is added. A project whose `origin` remote names a repository is one project on every computer; a folder without one is this computer's alone. A project whose `.mcp.json` or `skills-lock.json` cannot be read or parsed is left out, with a warning, and the site drops what it had there until it can be. In each project:
+
+- its `.claude/skills`, its `skills-lock.json` and the plugins installed there;
+- its `.mcp.json`;
+- its `CLAUDE.md`, `AGENTS.md` and `.claude/rules/**/*.md`, and the memory Claude Code keeps for it in `~/.claude/projects/<folder>/memory/*.md`;
+- its `.claude/agents/**/*.md`.
+
+`CLAUDE_CONFIG_DIR`, when set, is read in place of `~/.claude`, and its `.claude.json` in place of `~/.claude.json`. A sync stops, sending nothing, when that folder is missing, or when a global skills folder, lock, plugin list or `.claude.json` is there but cannot be read or parsed, rather than report less than there is. One sync takes up to 5,000 items and 299 projects.
 
 ## What it sends
 
-For each place, each skill's or plugin's name, the GitHub repository or marketplace it comes from as an https address, its folder in that repository, and a hash or version. The project's name is the one you give with `--project`, else its git remote's `owner/repo`, else its folder's name, and a GitHub remote is also sent as the project's repository; the site keeps the name only as a slug, such as `owner-repo`. It sends no path on your computer and no file's contents; a name it cannot send as it is, it lists and leaves out.
+For each place, global or a project:
+
+- a skill's or plugin's name, the GitHub repository or marketplace it comes from as an https address, its folder in that repository, and a hash or version;
+- an MCP server's name, its transport (stdio, HTTP or SSE), and for stdio the command's own name, such as `npx`, with the package a runner such as `npx`, `uvx`, `bunx` or `pnpm dlx` starts; for HTTP and SSE, the address's origin and its path up to the first part that is not a short word such as `mcp`, `sse` or `v1`, since some addresses carry a key there. A flag the CLI does not know ends its search for the package, since its value could be a key. Never its `env` or header values, its other arguments, a query, or a user name and password. WebSocket and SDK servers are left out;
+- a memory file's path from its folder, such as `rules/common/testing.md`, and an agent's name, each with a SHA-256 of the file, never its contents.
+
+The project's name is the one you give with `--project`, else its git remote's `owner/repo`, else its folder's name, and a GitHub remote is also sent as the project's repository; the site keeps the name only as a slug, such as `owner-repo`, and a folder's name as you see it. It sends no path on your computer; a name it cannot send as it is, it lists and leaves out.
 
 ## Where it keeps the key
 

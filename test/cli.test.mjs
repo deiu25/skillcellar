@@ -1,9 +1,10 @@
+import { execFile } from "node:child_process";
 import { chmod, mkdir, readFile, rm, stat, symlink, writeFile } from "node:fs/promises";
 import { createServer } from "node:http";
 import { join } from "node:path";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { syncPayloadSchema } from "@/lib/sync/schemas";
-import { LOCK_HASH, makeComputer, run, TREE_HASH } from "./fixture.mjs";
+import { LOCK_HASH, makeComputer, PLANTED, run, sessionName, TREE_HASH } from "./fixture.mjs";
 
 const KEY = `skc_${"a".repeat(64)}`;
 const REVOKED = `skc_${"b".repeat(64)}`;
@@ -29,7 +30,9 @@ function fakeSite(request, response) {
     if (request.method === "POST" && request.url === "/api/v1/sync") {
       const payload = JSON.parse(body);
       received.push(payload);
-      return answer(200, { project: payload.project ? "ada-app" : null, added: payload.items.length, kept: 0, removed: 0, skipped: 0 });
+      const projects = payload.places.flatMap((place) => (place.project ? [place.project.name.toLowerCase().replace(/[^a-z0-9]+/g, "-")] : []));
+      const items = payload.places.reduce((n, place) => n + place.items.length, 0);
+      return answer(200, { projects, added: items, kept: 0, removed: 0, skipped: 0, left: ["notes: your project notes-laptop is a project with a git remote; sync this folder on its own with --project <another name>."] });
     }
     answer(404, { error: "Not found." });
   });
@@ -60,20 +63,33 @@ async function another(change) {
 }
 
 const notesFile = (home) => join(home, ".claude", "skills", "my-notes", "references", "a.md");
+const names = (place) => place.items.map((item) => `${item.kind}:${item.name}`);
 
 describe("skillcellar sync --dry-run", () => {
-  it("prints the global and the project's payloads, with no path from this computer", async () => {
-    const { code, stdout, stderr } = await run(["sync", "--dry-run"], { cwd: join(computer.project, ".claude"), env: env() });
+  it("prints one payload for the whole computer: the global place, then every project Claude Code knows", async () => {
+    const { code, stdout, stderr } = await run(["sync", "--dry-run"], { cwd: computer.home, env: env() });
     expect(code).toBe(0);
     expect(stderr).toContain("bad name");
-    const [global, project] = JSON.parse(stdout);
+    expect(stderr).toContain("socket");
+    const payload = JSON.parse(stdout);
+    expect(payload).toMatchObject({ device: null, complete: true });
+    const [global, app, notes, ...rest] = payload.places;
+    expect(rest).toEqual([]);
 
-    expect(global).toMatchObject({ device: null, scope: "global", project: null });
-    expect(global.items.map((item) => `${item.kind}:${item.name}`)).toEqual([
+    expect(global).toMatchObject({ scope: "global", project: null });
+    expect(names(global)).toEqual([
       "skill:my-notes",
       "skill:react-components",
       "plugin:local-tool@my-folder",
       "plugin:superpowers@claude-plugins-official",
+      "mcp:docs",
+      "mcp:vercel",
+      "mcp:zapier",
+      "mcp:local",
+      "memory:CLAUDE.md",
+      "memory:rules/common/testing.md",
+      "agent:reviewer",
+      "agent:team/lead",
     ]);
     expect(global.items[0]).toMatchObject({ source: null, skillPath: null, hashKind: "sha256", hash: expect.stringMatching(/^[0-9a-f]{64}$/) });
     expect(global.items[1]).toEqual({
@@ -88,41 +104,104 @@ describe("skillcellar sync --dry-run", () => {
     // A marketplace of local folders is named, never located.
     expect(global.items[2]).toMatchObject({ source: null, hashKind: "version", version: "58267944f921" });
     expect(global.items[3]).toMatchObject({ source: "https://github.com/anthropics/claude-plugins-official", version: "7.0.0" });
+    // An MCP server by what it runs: the command's name and the package, or the address up to a key in its path.
+    expect(global.items.filter((item) => item.kind === "mcp").map((item) => [item.name, item.transport, item.target])).toEqual([
+      ["docs", "stdio", "npx @upstash/context7-mcp@latest"],
+      ["vercel", "http", "https://mcp.vercel.com/mcp"],
+      ["zapier", "sse", "https://actions.zapier.com/mcp"],
+      ["local", "stdio", "node"],
+    ]);
+    expect(global.items.find((item) => item.name === "CLAUDE.md")).toMatchObject({ hashKind: "sha256", hash: expect.stringMatching(/^[0-9a-f]{64}$/) });
 
-    expect(project).toMatchObject({ scope: "project", project: { name: "Ada/App", repo: "ada/app" } });
-    expect(project.items).toEqual([
+    expect(app).toMatchObject({ scope: "project", project: { name: "Ada/App", repo: "ada/app", remote: true } });
+    expect(app.items.slice(0, 2)).toEqual([
       { kind: "skill", name: "neon", source: "https://github.com/neondatabase/agent-skills", skillPath: "skills/neon", hash: LOCK_HASH, hashKind: "sha256", version: null },
       { kind: "plugin", name: "app-helper@team", source: "https://gitlab.com/team/plugins.git", skillPath: null, hash: null, hashKind: "version", version: "2.1.0" },
     ]);
+    expect(names(app).slice(2)).toEqual(["mcp:db", "mcp:figma", "memory:CLAUDE.md", "memory:AGENTS.md", "memory:rules/api.md", "memory:memory/MEMORY.md", "agent:migrator"]);
+    expect(app.items.filter((item) => item.kind === "mcp").map((item) => item.target)).toEqual(["uvx mcp-server-postgres", "http://127.0.0.1:3845/mcp"]);
 
+    // A folder with no git remote, which Claude Code knows only from a session, is this computer's own.
+    expect(notes).toMatchObject({ scope: "project", project: { name: "notes", repo: null, remote: false } });
+    expect(names(notes)).toEqual(["memory:CLAUDE.md"]);
+  });
+
+  it("sends no path, file content, environment or header value, argument, query or credentials", async () => {
+    const { stdout } = await run(["sync", "--dry-run"], { cwd: computer.project, env: env() });
     expect(stdout).not.toContain(computer.base);
     expect(stdout).not.toMatch(/"(\/|[A-Za-z]:\\)/);
+    for (const planted of Object.values(PLANTED)) expect(stdout).not.toContain(planted);
+    expect(stdout).not.toContain("?");
   });
 
-  it("prints payloads the site's own schema takes as they are", async () => {
+  it("prints a payload the site's own schema takes as it is", async () => {
     const { stdout } = await run(["sync", "--dry-run"], { cwd: computer.project, env: env() });
-    for (const payload of JSON.parse(stdout)) expect(syncPayloadSchema.safeParse({ ...payload, device: LAPTOP.id }).error).toBeUndefined();
+    expect(syncPayloadSchema.safeParse({ ...JSON.parse(stdout), device: LAPTOP.id }).error).toBeUndefined();
   });
 
-  it("reports nothing as a project from the home folder, where ~/.claude/skills is the global one, also through a link to it", async () => {
-    const { code, stdout } = await run(["sync", "--dry-run"], { cwd: computer.home, env: env() });
-    expect(code).toBe(0);
-    expect(JSON.parse(stdout).map((payload) => payload.scope)).toEqual(["global"]);
-
-    const link = join(computer.base, "home-link");
-    await symlink(computer.home, link);
-    const linked = await run(["sync", "--dry-run"], { cwd: computer.home, env: { HOME: link } });
-    expect(JSON.parse(linked.stdout).map((payload) => payload.scope)).toEqual(["global"]);
-  });
-
-  it("names the project with --project, and refuses a name with no letter or digit, or one given outside a project", async () => {
-    const named = await run(["sync", "--dry-run", "--project", "Work"], { cwd: computer.project, env: env() });
-    expect(JSON.parse(named.stdout)[1].project).toEqual({ name: "Work", repo: "ada/app" });
+  it("reports only the project it is run in with --project, under that name, and refuses a name with no letter or digit, or one given outside a project", async () => {
+    const named = await run(["sync", "--dry-run", "--project", "Work"], { cwd: join(computer.project, ".claude"), env: env() });
+    const payload = JSON.parse(named.stdout);
+    expect(payload.complete).toBe(false);
+    expect(payload.places.map((place) => place.project)).toEqual([null, { name: "Work", repo: "ada/app", remote: true }]);
+    // Its session memory comes with it, though the session ran in the project's root.
+    expect(names(payload.places[1])).toContain("memory:memory/MEMORY.md");
 
     const blank = await run(["sync", "--dry-run", "--project", "!!!"], { cwd: computer.project, env: env() });
     expect(blank.code).toBe(2);
     expect(blank.stderr).toContain("--project needs a letter a–z or a digit 0–9.");
     expect((await run(["sync", "--dry-run", "--project", "Work"], { cwd: computer.home, env: env() })).code).toBe(2);
+  });
+
+  it("counts the home folder, a folder that is gone and Claude Code's own folder as no project, also through a link to home", async () => {
+    const other = await another(async ({ home }) => {
+      const json = JSON.parse(await readFile(join(home, ".claude.json"), "utf8"));
+      json.projects[join(home, ".claude", "homunculus")] = { mcpServers: {} };
+      await mkdir(join(home, ".claude", "homunculus", ".claude", "skills", "x"), { recursive: true });
+      await writeFile(join(home, ".claude", "homunculus", "CLAUDE.md"), "# Not a project\n");
+      await writeFile(join(home, ".claude.json"), JSON.stringify(json));
+    });
+    const { stdout } = await run(["sync", "--dry-run"], { cwd: other.home, env: { HOME: other.home } });
+    expect(JSON.parse(stdout).places.map((place) => place.project?.name ?? "global")).toEqual(["global", "Ada/App", "notes"]);
+
+    const link = join(other.base, "home-link");
+    await symlink(other.home, link);
+    const linked = await run(["sync", "--dry-run", "--project", "x"], { cwd: other.home, env: { HOME: link } });
+    expect(linked.code).toBe(2);
+  });
+
+  it("sends every checkout of the repository it runs in with --project, so none loses what only another reported", async () => {
+    const other = await another(async ({ base, home }) => {
+      const worktree = join(base, "work", "app-two");
+      await new Promise((done, fail) => execFile("git", ["init", "-q", worktree], (error) => (error ? fail(error) : done())));
+      await new Promise((done, fail) => execFile("git", ["-C", worktree, "remote", "add", "origin", "https://github.com/ada/app.git"], (error) => (error ? fail(error) : done())));
+      const json = JSON.parse(await readFile(join(home, ".claude.json"), "utf8"));
+      json.projects[worktree] = { mcpServers: {} };
+      await writeFile(join(home, ".claude.json"), JSON.stringify(json));
+    });
+    const { stdout } = await run(["sync", "--dry-run", "--project", "App"], { cwd: other.project, env: { HOME: other.home } });
+    const payload = JSON.parse(stdout);
+    expect(payload.complete).toBe(false);
+    expect(payload.places.slice(1).map((place) => place.project)).toEqual([
+      { name: "App", repo: "ada/app", remote: true },
+      { name: "App", repo: "ada/app", remote: true },
+    ]);
+  });
+
+  it("merges two checkouts of one repository into one place on the site, sending each", async () => {
+    const other = await another(async ({ base, home, project }) => {
+      const worktree = join(base, "work", "app-two");
+      await new Promise((done, fail) => execFile("git", ["init", "-q", worktree], (error) => (error ? fail(error) : done())));
+      await new Promise((done, fail) => execFile("git", ["-C", worktree, "remote", "add", "origin", "https://github.com/ada/app.git"], (error) => (error ? fail(error) : done())));
+      await writeFile(join(worktree, "CLAUDE.md"), "# Two\n");
+      const json = JSON.parse(await readFile(join(home, ".claude.json"), "utf8"));
+      json.projects[worktree] = { mcpServers: {} };
+      json.projects[project] = json.projects[project] ?? { mcpServers: {} };
+      await writeFile(join(home, ".claude.json"), JSON.stringify(json));
+    });
+    const { stdout } = await run(["sync", "--dry-run"], { cwd: other.home, env: { HOME: other.home } });
+    const projects = JSON.parse(stdout).places.slice(1).map((place) => place.project);
+    expect(projects.filter((project) => project.repo === "ada/app")).toHaveLength(2);
   });
 
   it("reads the skills CLI's lock under XDG_STATE_HOME when that is set, where the skills CLI writes it then", async () => {
@@ -133,7 +212,7 @@ describe("skillcellar sync --dry-run", () => {
     await writeFile(join(state, "skills", ".skill-lock.json"), JSON.stringify({ ...lock, skills: { "react:components": entry } }));
 
     const { stdout } = await run(["sync", "--dry-run"], { cwd: computer.home, env: { ...env(), XDG_STATE_HOME: state } });
-    expect(JSON.parse(stdout)[0].items.find((item) => item.name === "react-components").hash).toBe("d".repeat(40));
+    expect(JSON.parse(stdout).places[0].items.find((item) => item.name === "react-components").hash).toBe("d".repeat(40));
   });
 
   it("sends no hash for a folder with a file it cannot read, and stops at a file it cannot parse rather than report less", async () => {
@@ -145,16 +224,48 @@ describe("skillcellar sync --dry-run", () => {
     );
     const { code, stdout } = await run(["sync", "--dry-run"], { cwd: other.home, env: { HOME: other.home } });
     expect(code).toBe(0);
-    const notes = JSON.parse(stdout)[0].items.find((item) => item.name === "my-notes");
+    const notes = JSON.parse(stdout).places[0].items.find((item) => item.name === "my-notes");
     expect(notes).toMatchObject(unreadable ? { hash: null, hashKind: null } : { hashKind: "sha256" });
 
-    await writeFile(join(other.home, ".claude", "plugins", "installed_plugins.json"), "{");
-    const broken = await run(["sync", "--dry-run"], { cwd: other.home, env: { HOME: other.home } });
-    expect(broken).toMatchObject({ code: 1, stdout: "" });
-    expect(broken.stderr).toContain("installed_plugins.json is not valid JSON.");
+    for (const broken of [join(other.home, ".claude", "plugins", "installed_plugins.json"), join(other.home, ".claude.json")]) {
+      const before = await readFile(broken, "utf8");
+      await writeFile(broken, "{");
+      const result = await run(["sync", "--dry-run"], { cwd: other.home, env: { HOME: other.home } });
+      expect(result).toMatchObject({ code: 1, stdout: "" });
+      expect(result.stderr).toContain("is not valid JSON.");
+      await writeFile(broken, before);
+    }
   });
 
-  it("stops when the Claude Code folder is not there, rather than report nothing", async () => {
+  it("leaves out only the project whose own file cannot be parsed, unless --project names it", async () => {
+    const other = await another(({ project }) => writeFile(join(project, ".mcp.json"), "{"));
+    const whole = await run(["sync", "--dry-run"], { cwd: other.home, env: { HOME: other.home } });
+    expect(whole.code).toBe(0);
+    expect(whole.stderr).toContain("Not reported: Ada/App, because");
+    expect(JSON.parse(whole.stdout).places.map((place) => place.project?.name ?? "global")).toEqual(["global", "notes"]);
+    const one = await run(["sync", "--dry-run", "--project", "App"], { cwd: other.project, env: { HOME: other.home } });
+    expect(one.code).toBe(1);
+    expect(one.stderr).toContain("is not valid JSON.");
+  });
+
+  it("reads a rules folder with a link back to itself once", async () => {
+    const other = await another(({ home }) => symlink(join(home, ".claude", "rules"), join(home, ".claude", "rules", "common", "loop")));
+    const { code, stdout } = await run(["sync", "--dry-run"], { cwd: other.home, env: { HOME: other.home } });
+    expect(code).toBe(0);
+    expect(names(JSON.parse(stdout).places[0]).filter((name) => name.startsWith("memory:"))).toEqual(["memory:CLAUDE.md", "memory:rules/common/testing.md"]);
+  });
+
+  it("reads Claude Code's folder and its .claude.json from CLAUDE_CONFIG_DIR, and stops when that folder is not there", async () => {
+    const other = await another(async ({ base, home }) => {
+      const custom = join(base, "custom");
+      await mkdir(join(custom, "agents"), { recursive: true });
+      await writeFile(join(custom, "agents", "solo.md"), "---\nname: solo\n---\n");
+      await writeFile(join(custom, ".claude.json"), JSON.stringify({ mcpServers: { only: { type: "http", url: "https://mcp.example.com/" } } }));
+      await rm(join(home, ".claude.json"));
+    });
+    const custom = await run(["sync", "--dry-run"], { cwd: other.home, env: { HOME: other.home, CLAUDE_CONFIG_DIR: join(other.base, "custom") } });
+    expect(names(JSON.parse(custom.stdout).places[0])).toEqual(["mcp:only", "agent:solo"]);
+
     const { code, stderr } = await run(["sync", "--dry-run"], { cwd: computer.home, env: { ...env(), CLAUDE_CONFIG_DIR: join(computer.base, "nowhere") } });
     expect(code).toBe(1);
     expect(stderr).toContain("There is no Claude Code folder at");
@@ -186,19 +297,41 @@ describe("skillcellar login and sync", () => {
     expect(JSON.parse(await readFile(path, "utf8"))).toEqual({ site, key: KEY, device: LAPTOP });
   });
 
-  it("sends one sync per place, from the device it logged in as, and the same payloads every time", async () => {
+  it("sends the whole computer in one request, from the device it logged in as, the same every time, and says what the site left out", async () => {
     received.length = 0;
     const first = await run(["sync"], { cwd: computer.project, env: env() });
     expect(first.code).toBe(0);
-    expect(first.stdout).toContain("Globally on Laptop: 2 skills and 2 plugins (4 new).");
-    expect(first.stdout).toContain("In ada-app on Laptop: 1 skill and 1 plugin (2 new).");
-    expect(received.map((payload) => [payload.device, payload.scope])).toEqual([
-      [LAPTOP.id, "global"],
-      [LAPTOP.id, "project"],
-    ]);
+    expect(first.stdout).toContain("Synced Laptop, globally and in 2 projects: 3 skills, 3 plugins, 6 MCP servers, 7 memory files, 3 agents (22 new).");
+    expect(first.stderr).toContain("Left out notes: your project notes-laptop is a project with a git remote");
+    expect(received).toHaveLength(1);
+    expect(received[0]).toMatchObject({ device: LAPTOP.id, complete: true });
 
     await run(["sync"], { cwd: computer.project, env: env() });
-    expect(received.slice(2)).toEqual(received.slice(0, 2));
+    expect(received[1]).toEqual(received[0]);
+  });
+
+  it("syncs a home of about 800 items in 26 places in one request", async () => {
+    const other = await another(async ({ base, home }) => {
+      const json = JSON.parse(await readFile(join(home, ".claude.json"), "utf8"));
+      for (let n = 0; n < 24; n += 1) {
+        const folder = join(base, "many", `project-${n}`);
+        await mkdir(join(folder, ".claude", "agents"), { recursive: true });
+        for (let m = 0; m < 30; m += 1) await writeFile(join(folder, ".claude", "agents", `agent-${m}.md`), `# ${n}-${m}\n`);
+        json.projects[folder] = { mcpServers: {} };
+      }
+      await writeFile(join(home, ".claude.json"), JSON.stringify(json));
+      await mkdir(join(home, ".config", "skillcellar"), { recursive: true });
+      await writeFile(join(home, ".config", "skillcellar", "config.json"), JSON.stringify({ site, key: KEY, device: LAPTOP }));
+    });
+    received.length = 0;
+    const { code, stdout } = await run(["sync"], { cwd: other.home, env: { HOME: other.home } });
+    expect(code).toBe(0);
+    expect(stdout).toContain("in 26 projects");
+    expect(received).toHaveLength(1);
+    const items = received[0].places.reduce((n, place) => n + place.items.length, 0);
+    expect(received[0].places).toHaveLength(27);
+    expect(items).toBeGreaterThan(740);
+    expect(syncPayloadSchema.safeParse(received[0]).error).toBeUndefined();
   });
 
   it("stops at a key the site refuses, and says what to do", async () => {
@@ -225,5 +358,11 @@ describe("skillcellar login and sync", () => {
     expect(plain.code).toBe(1);
     expect(plain.stderr).toContain("The saved site, http://example.com, is not an https address.");
     expect(received).toEqual([]);
+  });
+});
+
+describe("sessionName", () => {
+  it("names a folder as Claude Code's projects folder does", () => {
+    expect(sessionName("/home/ada/Documents/andrei-design.ro")).toBe("-home-ada-Documents-andrei-design-ro");
   });
 });

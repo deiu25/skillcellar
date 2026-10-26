@@ -1,6 +1,9 @@
 import { readdir, readFile, realpath, stat } from "node:fs/promises";
 import { join } from "node:path";
+import { agentItems, memoryItems } from "./files.mjs";
 import { folderHash } from "./hash.mjs";
+import { mcpItems } from "./mcp.mjs";
+import { sessionFolderName } from "./places.mjs";
 
 // What the site accepts, checked here too, so a sync never fails on one odd folder: a name an
 // install prompt can print as it is, a path inside a repository, and an https address.
@@ -156,14 +159,20 @@ async function skillItems(dir, lock, lockHashKind, skipped) {
   return items;
 }
 
-const samePath = async (a, b) => (await realpath(a).catch(() => a)) === (await realpath(b).catch(() => b));
+const real = (path) => realpath(path).catch(() => path);
+
+async function inFolders(path, folders) {
+  const target = await real(path);
+  for (const folder of folders) if ((await real(folder)) === target) return true;
+  return false;
+}
 
 /**
  * The plugins Claude Code lists as installed, by `<plugin>@<marketplace>`: with no project, those
- * installed for the user; with one, those installed in that project. A plugin whose installed copy
- * is gone from disk is not counted.
+ * installed for the user; with one, those installed in that project, from its root or a folder in
+ * it. A plugin whose installed copy is gone from disk is not counted.
  */
-async function pluginItems(claudeDir, projectRoot, skipped) {
+async function pluginItems(claudeDir, projectFolders, skipped) {
   const installed = await readJson(join(claudeDir, "plugins", "installed_plugins.json"));
   const marketplaces = (await readJson(join(claudeDir, "plugins", "known_marketplaces.json"))) ?? {};
   const items = [];
@@ -171,8 +180,8 @@ async function pluginItems(claudeDir, projectRoot, skipped) {
     if (!Array.isArray(installs)) continue;
     let install = null;
     for (const candidate of installs) {
-      const here = projectRoot
-        ? (candidate?.scope === "project" || candidate?.scope === "local") && typeof candidate.projectPath === "string" && (await samePath(candidate.projectPath, projectRoot))
+      const here = projectFolders
+        ? (candidate?.scope === "project" || candidate?.scope === "local") && typeof candidate.projectPath === "string" && (await inFolders(candidate.projectPath, projectFolders))
         : candidate?.scope === "user";
       if (here && typeof candidate.installPath === "string" && (await stat(candidate.installPath).catch(() => null))?.isDirectory()) {
         install = candidate;
@@ -206,18 +215,67 @@ async function pluginItems(claudeDir, projectRoot, skipped) {
 export const globalLockPath = (home, env = process.env) =>
   env.XDG_STATE_HOME ? join(env.XDG_STATE_HOME, "skills", ".skill-lock.json") : join(home, ".agents", ".skill-lock.json");
 
-/** What is installed for every project on this computer: ~/.claude/skills, with the skills CLI's lock, and the user's plugins. */
-export async function scanGlobal({ home, claudeDir }) {
-  const skipped = [];
-  const lock = await readJson(globalLockPath(home));
-  const skills = await skillItems(join(claudeDir, "skills"), lock, "git-tree", skipped);
-  return { items: [...skills, ...(await pluginItems(claudeDir, null, skipped))], skipped };
+/** Items with one of each name per kind: a place's folders can name the same server or file twice. */
+function distinct(items) {
+  const seen = new Set();
+  return items.filter((item) => {
+    const key = `${item.kind}/${item.name}`;
+    if (seen.has(key)) return false;
+    seen.add(key);
+    return true;
+  });
 }
 
-/** What is installed in one project: its .claude/skills, with its skills-lock.json, and the plugins installed there. */
-export async function scanProject({ root, claudeDir }) {
+/**
+ * What every project on this computer loads: ~/.claude/skills, with the skills CLI's lock, the
+ * user's plugins and MCP servers, ~/.claude/CLAUDE.md and its rules, and its agents.
+ */
+export async function scanGlobal({ home, claudeDir, claudeJson }) {
+  const skipped = [];
+  const lock = await readJson(globalLockPath(home));
+  const items = [
+    ...(await skillItems(join(claudeDir, "skills"), lock, "git-tree", skipped)),
+    ...(await pluginItems(claudeDir, null, skipped)),
+    ...mcpItems(claudeJson?.mcpServers, skipped),
+    ...(await memoryItems(
+      [
+        { name: "CLAUDE.md", file: join(claudeDir, "CLAUDE.md") },
+        { name: "rules", dir: join(claudeDir, "rules"), deep: true },
+      ],
+      skipped,
+    )),
+    ...(await agentItems(join(claudeDir, "agents"), skipped)),
+  ];
+  return { items: distinct(items), skipped };
+}
+
+/**
+ * What one project has: its .claude/skills, with its skills-lock.json, the plugins installed
+ * there, its MCP servers (.mcp.json, and those Claude Code keeps for a folder in it), its
+ * CLAUDE.md, AGENTS.md and rules, the session memory of each folder Claude Code ran in, and its
+ * agents.
+ */
+export async function scanProject({ root, folders = [root], claudeDir, claudeJson }) {
   const skipped = [];
   const lock = await readJson(join(root, "skills-lock.json"));
-  const skills = await skillItems(join(root, ".claude", "skills"), lock, "sha256", skipped);
-  return { items: [...skills, ...(await pluginItems(claudeDir, root, skipped))], skipped };
+  const mcpJson = await readJson(join(root, ".mcp.json"));
+  const items = [
+    ...(await skillItems(join(root, ".claude", "skills"), lock, "sha256", skipped)),
+    ...(await pluginItems(claudeDir, [root, ...folders], skipped)),
+    ...mcpItems(mcpJson?.mcpServers, skipped),
+    ...folders.flatMap((folder) => mcpItems(claudeJson?.projects?.[folder]?.mcpServers, skipped)),
+    ...(await memoryItems(
+      [
+        { name: "CLAUDE.md", file: join(root, "CLAUDE.md") },
+        { name: "AGENTS.md", file: join(root, "AGENTS.md") },
+        { name: "rules", dir: join(root, ".claude", "rules"), deep: true },
+        // Claude Code's docs put a repository's memory under its root's name, and a session's files
+        // under its folder's: both are read.
+        ...[...new Set([root, ...folders])].map((folder) => ({ name: "memory", dir: join(claudeDir, "projects", sessionFolderName(folder), "memory"), deep: false })),
+      ],
+      skipped,
+    )),
+    ...(await agentItems(join(root, ".claude", "agents"), skipped)),
+  ];
+  return { items: distinct(items), skipped };
 }

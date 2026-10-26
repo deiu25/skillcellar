@@ -1,7 +1,7 @@
 {
   "name": "skillcellar",
-  "version": "0.1.0",
-  "description": "Sync the Claude Code skills and plugins installed on this computer to your SkillCellar library.",
+  "version": "0.2.0",
+  "description": "Sync what Claude Code has on this computer (skills, plugins, MCP servers, memory and agents) to your SkillCellar library, by name and hash.",
   "private": true,
   "type": "module",
   "bin": {
