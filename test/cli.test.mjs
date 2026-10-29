@@ -252,6 +252,29 @@ describe("skillcellar sync --dry-run", () => {
     expect(one.stderr).toContain("is not valid JSON.");
   });
 
+  it("with a project unread, sends an emptied project to empty it, and leaves out every other checkout of the unread one", async () => {
+    const other = await another(async ({ base, home, project, notes }) => {
+      await writeFile(join(project, ".mcp.json"), "{");
+      await rm(join(notes, "CLAUDE.md"));
+      // A second checkout of the same repository, readable, which alone would stand for the project.
+      const second = join(base, "work", "app-two");
+      await new Promise((done, fail) => execFile("git", ["init", "-q", second], (error) => (error ? fail(error) : done())));
+      await new Promise((done, fail) => execFile("git", ["-C", second, "remote", "add", "origin", "git@github.com:Ada/App.git"], (error) => (error ? fail(error) : done())));
+      await writeFile(join(second, "CLAUDE.md"), "# Second checkout\n");
+      const json = JSON.parse(await readFile(join(home, ".claude.json"), "utf8"));
+      json.projects[second] = { mcpServers: {} };
+      await writeFile(join(home, ".claude.json"), JSON.stringify(json));
+    });
+    const { code, stdout } = await run(["sync", "--dry-run"], { cwd: other.home, env: { HOME: other.home } });
+    expect(code).toBe(0);
+    const payload = JSON.parse(stdout);
+    expect(payload.complete).toBe(false);
+    expect(payload.places.map((place) => [place.project?.name ?? "global", place.items.length > 0])).toEqual([
+      ["global", true],
+      ["notes", false],
+    ]);
+  });
+
   it("reads a rules folder with a link back to itself once", async () => {
     const other = await another(({ home }) => symlink(join(home, ".claude", "rules"), join(home, ".claude", "rules", "common", "loop")));
     const { code, stdout } = await run(["sync", "--dry-run"], { cwd: other.home, env: { HOME: other.home } });

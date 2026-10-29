@@ -158,6 +158,9 @@ function summary(payload, result, deviceName, whole) {
  */
 const claudeJsonPath = (home) => (process.env.CLAUDE_CONFIG_DIR?.trim() ? join(process.env.CLAUDE_CONFIG_DIR.trim(), ".claude.json") : join(home, ".claude.json"));
 
+/** What makes checkouts one project on the site: their GitHub repository, else their name. */
+const identity = (project) => project.repo ?? project.name.toLowerCase();
+
 /** The tasks a sync closed, in one line. */
 function closedLine(closed) {
   const done = closed.map((task) => `${task.action === "remove" ? "removed" : "installed"} ${task.name} ${task.project ? `in ${task.project}` : "globally"}`);
@@ -186,16 +189,15 @@ async function sync(flags, print, warn) {
     if (!here) throw new UsageError("Run sync --project inside the project's folder, not in your home folder.");
     if (!/[A-Za-z0-9]/.test(flags.project)) throw new UsageError("--project needs a letter a–z or a digit 0–9.");
     // Every checkout of the same repository is one project on the site, so all of them go together.
-    const identity = (project) => project.repo ?? project.name.toLowerCase();
     const same = projects.filter((known) => known.root === here.root || (here.remote && known.remote && identity(known) === identity(here)));
     projects = (same.length ? same : [{ ...here, folders: new Set([cwd]) }]).map((known) => ({ ...known, name: flags.project }));
   }
 
   const global = await scanGlobal({ home, claudeDir, claudeJson });
   const skipped = [...global.skipped];
-  const places = [];
+  let places = [];
   const empty = [];
-  let unread = false;
+  const unread = new Set();
   for (const project of projects) {
     if (!/[A-Za-z0-9]/.test(project.name)) {
       warn(`Not reported: ${project.name} has no letter a–z or digit 0–9 to name its project by. Sync it from its folder with --project <name>.`);
@@ -207,7 +209,7 @@ async function sync(flags, print, warn) {
     } catch (error) {
       // One project's broken file stops only that project in a sync of the whole computer.
       if (!whole) throw error;
-      unread = true;
+      unread.add(identity(project));
       warn(`Not reported: ${project.name}, because ${error.message} The site keeps what it had there until a sync can read it.`);
       continue;
     }
@@ -218,11 +220,12 @@ async function sync(flags, print, warn) {
     else places.push(place);
   }
   // With a project unread, the sync replaces only the places it sends, so the site keeps the unread
-  // one as it was and closes no task there; an empty place is then sent, to empty it.
-  const complete = whole && !unread;
-  if (whole && unread) places.push(...empty);
+  // one as it was and closes no task there; an empty place is then sent, to empty it. Another
+  // checkout of the unread project is left out too, or it would replace the project on its own.
+  const complete = whole && !unread.size;
+  if (!complete) places = [...places, ...empty].filter((place) => !unread.has(identity(place.project)));
   if (places.length > PROJECTS_PER_SYNC) {
-    throw new Error(`This computer has ${places.length} projects with something in them, and one sync takes ${PROJECTS_PER_SYNC}. Sync each one you need from its folder with --project <name>.`);
+    throw new Error(`This computer has ${places.length} projects to send, and one sync takes ${PROJECTS_PER_SYNC}. Sync each one you need from its folder with --project <name>.`);
   }
   places.sort((a, b) => (a.project.name < b.project.name ? -1 : a.project.name > b.project.name ? 1 : 0));
   if (skipped.length) {
