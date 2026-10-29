@@ -1,7 +1,7 @@
 {
   "name": "skillcellar",
   "version": "0.3.0",
-  "description": "Sync what Claude Code has on this computer (skills, plugins, MCP servers, memory and agents) to your SkillCellar library, by name and hash, and carry out the install tasks you queue there.",
+  "description": "Sync what Claude Code has on this computer (skills, plugins, MCP servers, memory and agents) to your SkillCellar library, by name and hash, and list the tasks you queue there for Claude Code to carry out.",
   "keywords": [
     "claude-code",
     "claude",

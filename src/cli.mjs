@@ -8,7 +8,7 @@ import { findProjects } from "./places.mjs";
 import { describePlan, localPlan } from "./plan.mjs";
 import { findProject } from "./project.mjs";
 import { ask, askSecret, firstLine, interactive } from "./prompt.mjs";
-import { installPulled, PULL_REF_RE, readPulled } from "./pull.mjs";
+import { checkProjectSkills, installPulled, PULL_REF_RE, readPulled } from "./pull.mjs";
 import { readJson, scanGlobal, scanProject } from "./scan.mjs";
 import { installSkill, skillFolder, skillState } from "./skill.mjs";
 
@@ -135,13 +135,13 @@ const KINDS = [
 ];
 
 /** One line on what a sync reported and changed. */
-function summary(payload, result, deviceName) {
+function summary(payload, result, deviceName, whole) {
   const items = payload.places.flatMap((place) => place.items);
   const counts = KINDS.flatMap(([kind, word]) => {
     const n = items.filter((item) => item.kind === kind).length;
     return n ? [plural(n, word)] : [];
   });
-  const projects = payload.complete ? plural(result.projects.length, "project") : (result.projects[0] ?? "no project");
+  const projects = whole ? plural(result.projects.length, "project") : (result.projects[0] ?? "no project");
   const changes = [result.added && `${result.added} new`, result.removed && `${result.removed} no longer there`].filter(Boolean);
   const manual =
     result.skipped === 1
@@ -149,7 +149,7 @@ function summary(payload, result, deviceName) {
       : result.skipped
         ? ` ${result.skipped} were marked by hand already; those marks stay as they are.`
         : "";
-  return `Synced ${deviceName}, globally and in ${projects}: ${counts.join(", ") || "nothing installed"}${changes.length ? ` (${changes.join(", ")})` : ""}.${manual}`;
+  return `Synced ${deviceName}, globally and in ${projects}: ${counts.join(", ") || "nothing installed"}.${changes.length ? ` Since the last sync: ${changes.join(", ")}.` : ""}${manual}`;
 }
 
 /**
@@ -179,9 +179,9 @@ async function sync(flags, print, warn) {
 
   const claudeJson = (await readJson(claudeJsonPath(home))) ?? {};
   const cwd = process.cwd();
-  const complete = flags.project === undefined;
+  const whole = flags.project === undefined;
   let projects = await findProjects({ home, claudeDir, claudeJson, cwd });
-  if (!complete) {
+  if (!whole) {
     const here = await findProject(cwd, home);
     if (!here) throw new UsageError("Run sync --project inside the project's folder, not in your home folder.");
     if (!/[A-Za-z0-9]/.test(flags.project)) throw new UsageError("--project needs a letter a–z or a digit 0–9.");
@@ -194,6 +194,8 @@ async function sync(flags, print, warn) {
   const global = await scanGlobal({ home, claudeDir, claudeJson });
   const skipped = [...global.skipped];
   const places = [];
+  const empty = [];
+  let unread = false;
   for (const project of projects) {
     if (!/[A-Za-z0-9]/.test(project.name)) {
       warn(`Not reported: ${project.name} has no letter a–z or digit 0–9 to name its project by. Sync it from its folder with --project <name>.`);
@@ -204,22 +206,28 @@ async function sync(flags, print, warn) {
       scanned = await scanProject({ root: project.root, folders: [...project.folders], claudeDir, claudeJson });
     } catch (error) {
       // One project's broken file stops only that project in a sync of the whole computer.
-      if (!complete) throw error;
-      warn(`Not reported: ${project.name}, because ${error.message} The site drops what it had there until it can be read.`);
+      if (!whole) throw error;
+      unread = true;
+      warn(`Not reported: ${project.name}, because ${error.message} The site keeps what it had there until a sync can read it.`);
       continue;
     }
     skipped.push(...scanned.skipped);
+    const place = { scope: "project", project: { name: project.name, repo: project.repo, remote: project.remote }, items: scanned.items };
     // A complete sync replaces every place on the device, so a project with nothing in it needs no place.
-    if (complete && !scanned.items.length) continue;
-    places.push({ scope: "project", project: { name: project.name, repo: project.repo, remote: project.remote }, items: scanned.items });
+    if (whole && !scanned.items.length) empty.push(place);
+    else places.push(place);
   }
+  // With a project unread, the sync replaces only the places it sends, so the site keeps the unread
+  // one as it was and closes no task there; an empty place is then sent, to empty it.
+  const complete = whole && !unread;
+  if (whole && unread) places.push(...empty);
   if (places.length > PROJECTS_PER_SYNC) {
     throw new Error(`This computer has ${places.length} projects with something in them, and one sync takes ${PROJECTS_PER_SYNC}. Sync each one you need from its folder with --project <name>.`);
   }
   places.sort((a, b) => (a.project.name < b.project.name ? -1 : a.project.name > b.project.name ? 1 : 0));
   if (skipped.length) {
     warn(
-      `Not reported, because its name cannot be sent as it is (up to 128 letters, digits and . _ @ + -, starting with a letter or digit; a plugin's reads <plugin>@<marketplace>) or its MCP transport is not stdio, http or sse: ${skipped.join(", ")}.`,
+      `Not reported, because its name cannot be sent as it is (up to 128 letters, digits and . _ @ + -, starting with a letter or digit; a plugin's name reads <plugin>@<marketplace>) or its MCP transport is not stdio, http or sse: ${skipped.join(", ")}.`,
     );
   }
 
@@ -235,10 +243,12 @@ async function sync(flags, print, warn) {
     return;
   }
   const result = await call(site, config.key, "POST", "/api/v1/sync", payload, VERSION);
-  print(summary(payload, result, config.device.name));
+  print(summary(payload, result, config.device.name, whole));
   for (const note of Array.isArray(result.left) ? result.left : []) warn(`Left out ${note}`);
-  if (Array.isArray(result.closed) && result.closed.length) print(closedLine(result.closed));
+  const closed = Array.isArray(result.closed) ? result.closed : [];
+  if (closed.length) print(closedLine(closed));
   if (result.open > 0) print(`${plural(result.open, "task")} still ${result.open === 1 ? "waits" : "wait"} for ${config.device.name}: run skillcellar plan to see ${result.open === 1 ? "it" : "them"}.`);
+  else if (closed.length) print(`No task waits for ${config.device.name} now.`);
 }
 
 /** Prints this computer's open tasks, with each project task's folder here. */
@@ -267,6 +277,7 @@ async function pull(flags, ref, print) {
   if (scope === "project") {
     const here = await findProject(process.cwd(), home);
     if (!here) throw new UsageError("Run pull --scope project inside the project's folder, not in your home folder.");
+    await checkProjectSkills(here.root);
     skills = join(here.root, ".claude", "skills");
   }
   const pulled = readPulled(await call(site, config.key, "GET", `/api/v1/pull?ref=${encodeURIComponent(ref)}`, undefined, VERSION));

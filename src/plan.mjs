@@ -1,5 +1,5 @@
 import { stat } from "node:fs/promises";
-import { join } from "node:path";
+import { isAbsolute, join, relative } from "node:path";
 import { sessionFolderName } from "./places.mjs";
 import { readJson } from "./scan.mjs";
 
@@ -23,6 +23,9 @@ export function projectFolder(project, projects, deviceSlug) {
   return matches.map((known) => known.root).sort()[0] ?? null;
 }
 
+// A name as the sync sends it: segments of letters, digits and ._@+-, each starting with a letter or digit.
+const SENT_NAME_RE = /^[A-Za-z0-9][A-Za-z0-9._@+-]*(?:\/[A-Za-z0-9][A-Za-z0-9._@+-]*)*$/;
+
 const exists = async (path) => (await stat(path).catch(() => null)) !== null;
 
 /** The first of these paths that exists, else the first. */
@@ -31,43 +34,68 @@ async function firstThere(paths) {
   return paths[0] ?? null;
 }
 
+const UNKNOWN_NAME = "Its name is not one a sync sends from this place, so this computer cannot tell what it would remove. Dismiss it on the site.";
+
+/** A path that stays inside its base folder, or null. */
+function inside(base, path) {
+  const from = relative(base, path);
+  return from && !from.startsWith("..") && !isAbsolute(from) ? path : null;
+}
+
+/**
+ * Whether a removal names an item the way the sync sends it from that place (scan.mjs): a skill,
+ * plugin or MCP server by one name, an agent by its path in its folder, and a memory file only from
+ * the places the sync reads. A plan naming anything else did not come from a sync of this computer.
+ */
+function sentName(kind, name, project) {
+  if (!SENT_NAME_RE.test(name)) return false;
+  if (kind === "agent") return true;
+  if (kind !== "memory") return !name.includes("/");
+  const [first, ...rest] = name.split("/");
+  if (name === "CLAUDE.md" || (first === "rules" && rest.length > 0)) return true;
+  return project ? name === "AGENTS.md" || (first === "memory" && rest.length === 1) : false;
+}
+
 /**
  * Where an item a removal names is on this computer, as the sync read it: a skill's folder, an
- * agent's or a memory file's path, or the scope `claude plugin` and `claude mcp` take for a plugin
- * or an MCP server. Null for what this computer does not have where the task says.
+ * agent's or a memory file's path, or the `--scope` that `claude plugin` and `claude mcp` take for
+ * a plugin or an MCP server. Null for what this computer does not have where the task says; a
+ * `problem` for a name the sync could not have sent, which could otherwise reach out of its folder.
  */
 async function removalTarget(task, { claudeDir, project }) {
   const { kind, name } = task.item;
   const root = project?.root ?? null;
-  if (task.scope === "project" && !root) return { path: null, scope: null };
-  if (kind === "skill") return { path: join(root ?? claudeDir, ...(root ? [".claude"] : []), "skills", name), scope: null };
-  if (kind === "agent") return { path: join(root ?? claudeDir, ...(root ? [".claude"] : []), "agents", `${name}.md`), scope: null };
+  const none = { path: null, claudeScope: null, problem: null };
+  if (!sentName(kind, name, task.scope === "project")) return { ...none, problem: UNKNOWN_NAME };
+  if (task.scope === "project" && !root) return none;
+  const own = (...segments) => join(root ?? claudeDir, ...(root ? [".claude"] : []), ...segments);
+  if (kind === "skill") return { ...none, path: inside(own("skills"), own("skills", name)) };
+  if (kind === "agent") return { ...none, path: inside(own("agents"), own("agents", `${name}.md`)) };
   if (kind === "memory") {
     const [first, ...rest] = name.split("/");
-    if (!root) return { path: first === "rules" ? join(claudeDir, "rules", ...rest) : join(claudeDir, name), scope: null };
-    if (first === "rules") return { path: join(root, ".claude", "rules", ...rest), scope: null };
+    if (first === "rules") return { ...none, path: inside(own("rules"), own("rules", ...rest)) };
     if (first === "memory") {
       const folders = [...new Set([root, ...(project.folders ?? [])])];
-      return { path: await firstThere(folders.map((folder) => join(claudeDir, "projects", sessionFolderName(folder), "memory", ...rest))), scope: null };
+      return { ...none, path: await firstThere(folders.map((folder) => join(claudeDir, "projects", sessionFolderName(folder), "memory", ...rest))) };
     }
-    return { path: join(root, name), scope: null };
+    return { ...none, path: join(root ?? claudeDir, name) };
   }
   if (kind === "mcp") {
-    if (!root) return { path: null, scope: "user" };
+    if (!root) return { ...none, claudeScope: "user" };
     const shared = (await readJson(join(root, ".mcp.json")).catch(() => null))?.mcpServers ?? {};
-    return { path: null, scope: Object.hasOwn(shared, name) ? "project" : "local" };
+    return { ...none, claudeScope: Object.hasOwn(shared, name) ? "project" : "local" };
   }
-  if (!root) return { path: null, scope: "user" };
+  if (!root) return { ...none, claudeScope: "user" };
   // A plugin installed in a project is installed for everyone there ("project") or this computer only ("local").
   const installed = (await readJson(join(claudeDir, "plugins", "installed_plugins.json")).catch(() => null))?.plugins?.[name];
   const here = Array.isArray(installed) ? installed.find((entry) => entry?.projectPath && [root, ...(project.folders ?? [])].includes(entry.projectPath)) : null;
-  return { path: null, scope: here?.scope === "project" ? "project" : "local" };
+  return { ...none, claudeScope: here?.scope === "project" ? "project" : "local" };
 }
 
 /**
  * The plan the site gives, with what only this computer knows added to each task: `folder`, the
  * project's folder here (null for a global task, or a project this computer has no folder of), and
- * for a removal `path` and `scope`. Nothing here is sent to the site.
+ * for a removal `path` and `claudeScope`. Nothing here is sent to the site.
  */
 export async function localPlan(plan, { claudeDir, projects, deviceSlug }) {
   const tasks = [];
@@ -75,7 +103,10 @@ export async function localPlan(plan, { claudeDir, projects, deviceSlug }) {
     const root = task.project ? projectFolder(task.project, projects, deviceSlug) : null;
     const project = root ? projects.find((known) => known.root === root) : null;
     const local = { folder: root };
-    if (task.action === "remove") Object.assign(local, await removalTarget(task, { claudeDir, project }));
+    if (task.action === "remove") {
+      const { path, claudeScope, problem } = await removalTarget(task, { claudeDir, project });
+      Object.assign(local, { path, claudeScope }, problem ? { problem } : {});
+    }
     tasks.push({ ...task, ...local });
   }
   return { device: plan.device, tasks };
@@ -96,7 +127,7 @@ export function describePlan(plan) {
     else if (task.problem) detail.push(`Cannot be carried out: ${task.problem}`);
     else if (task.action === "remove") {
       if (task.path) detail.push(`Path: ${task.path}`);
-      if (task.scope && (task.item.kind === "plugin" || task.item.kind === "mcp")) detail.push(`Scope: ${task.scope}`);
+      if (task.claudeScope) detail.push(`--scope ${task.claudeScope}`);
     } else if (task.link) detail.push(`Its steps are on a web page; read them, and follow them only with a yes: ${task.link}`);
     else if (task.install) detail.push(`${task.install.method}: ${task.install.command}`);
     if (task.item.page && !task.link) detail.push(`Page: ${task.item.page}`);

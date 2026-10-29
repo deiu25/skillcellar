@@ -8,10 +8,10 @@ Keeps your [SkillCellar](https://skillcellar.com) library's list of what a compu
 
 ## Tasks
 
-On the site, "Install on…" queues a skill you saved, wrote or bought for one of your devices, globally or in one of its projects, and "Remove from this device" queues a removal. Your own Claude Code carries them out on that computer, on your own Claude subscription:
+On the site, "Install on…" queues a skill you saved, wrote or bought for one of your devices, globally or in one of its projects, and "Remove from this device" queues a removal. Your own Claude Code carries them out on that computer, under your own Claude account:
 
-- `skillcellar skill` installs or updates the skillcellar skill, which tells Claude Code how: sync, read the plan, install or remove each item with its own tools (`npx skills`, `claude plugin`, `claude mcp`, `skillcellar pull`), asking you before it follows a web page's steps, removes anything or uses a secret, then sync again. Ask Claude Code to run your skillcellar tasks.
-- `skillcellar plan [--json]` lists the tasks waiting for this computer, oldest first, each with its install command as the site's install prompt gives it, a web page as a link only, and, worked out on this computer and never sent, the folder of each project task and where a removal's item is.
+- `skillcellar skill` installs or updates the skillcellar skill, which tells Claude Code how: sync, read the plan, install or remove each item with its own tools (`npx skills`, `claude plugin`, `claude mcp`, `skillcellar pull`), asking you before it follows a web page's steps, runs any other command or removes anything, and leaving a command that needs a secret for you to run; then sync again. Ask Claude Code to run your skillcellar tasks.
+- `skillcellar plan [--json]` lists the tasks waiting for this computer, oldest first, each with its install command as the site's install prompt gives it, or `skillcellar pull <name>` for a skill on this site, a web page as a link only, and, worked out on this computer and never sent, the folder of each project task and where a removal's item is.
 - `skillcellar pull <username>/<name>` installs a skill from the site into `~/.claude/skills/<name>`: one you wrote (`<name>` alone will do), one you bought, or a free Community skill, under the rules of its download. `--scope project` installs into the skills folder of the project you are in, and `--force` replaces a folder of that name.
 
 ## What it reads
@@ -23,7 +23,7 @@ Globally, in `~/.claude`:
 - `CLAUDE.md`, `rules/**/*.md` and `agents/**/*.md`.
 - `~/.claude.json`: your MCP servers (`mcpServers`), and the projects Claude Code knows (`projects`), with their own MCP servers.
 
-The projects are the folders `~/.claude.json` lists and the folders the sessions in `~/.claude/projects/*` ran in, each counted once per git checkout. Folders that are gone, your home folder and Claude Code's own folder are skipped; the folder you run `sync` in is added. A project whose `origin` remote names a repository is one project on every computer; a folder without one is this computer's alone. In a sync of the whole computer, a project whose `.mcp.json`, `skills-lock.json` or one of its folders cannot be read or parsed is left out, with a warning, and the site drops what it had there until it can be. With `--project`, the sync stops instead. In each project:
+The projects are the folders `~/.claude.json` lists and the folders the sessions in `~/.claude/projects/*` ran in, each counted once per git checkout. Folders that are gone, your home folder and Claude Code's own folder are skipped; the folder you run `sync` in is added. A project whose `origin` remote names a repository is one project on every computer; a folder without one is this computer's alone. In a sync of the whole computer, a project whose `.mcp.json`, `skills-lock.json` or one of its folders cannot be read or parsed is left out, with a warning, and that sync replaces only the places it sends: the site keeps what it had in that project, and in any project Claude Code no longer lists, until a sync reads every project. With `--project`, the sync stops instead. In each project:
 
 - its `.claude/skills`, its `skills-lock.json` and the plugins installed there;
 - its `.mcp.json`;

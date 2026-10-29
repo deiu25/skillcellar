@@ -242,7 +242,11 @@ describe("skillcellar sync --dry-run", () => {
     const whole = await run(["sync", "--dry-run"], { cwd: other.home, env: { HOME: other.home } });
     expect(whole.code).toBe(0);
     expect(whole.stderr).toContain("Not reported: Ada/App, because");
-    expect(JSON.parse(whole.stdout).places.map((place) => place.project?.name ?? "global")).toEqual(["global", "notes"]);
+    expect(whole.stderr).toContain("The site keeps what it had there until a sync can read it.");
+    const payload = JSON.parse(whole.stdout);
+    expect(payload.places.map((place) => place.project?.name ?? "global")).toEqual(["global", "notes"]);
+    // Replacing only the places it sends, it leaves the unread project's items, and their tasks, as they were.
+    expect(payload.complete).toBe(false);
     const one = await run(["sync", "--dry-run", "--project", "App"], { cwd: other.project, env: { HOME: other.home } });
     expect(one.code).toBe(1);
     expect(one.stderr).toContain("is not valid JSON.");
@@ -301,7 +305,7 @@ describe("skillcellar login and sync", () => {
     received.length = 0;
     const first = await run(["sync"], { cwd: computer.project, env: env() });
     expect(first.code).toBe(0);
-    expect(first.stdout).toContain("Synced Laptop, globally and in 2 projects: 3 skills, 3 plugins, 6 MCP servers, 7 memory files, 3 agents (22 new).");
+    expect(first.stdout).toContain("Synced Laptop, globally and in 2 projects: 3 skills, 3 plugins, 6 MCP servers, 7 memory files, 3 agents. Since the last sync: 22 new.");
     expect(first.stderr).toContain("Left out notes: your project notes-laptop is a project with a git remote");
     expect(received).toHaveLength(1);
     expect(received[0]).toMatchObject({ device: LAPTOP.id, complete: true });

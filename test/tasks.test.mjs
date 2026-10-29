@@ -1,4 +1,4 @@
-import { mkdir, readFile, rm, stat, writeFile } from "node:fs/promises";
+import { mkdir, readFile, rm, stat, symlink, writeFile } from "node:fs/promises";
 import { createServer } from "node:http";
 import { join } from "node:path";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
@@ -29,6 +29,9 @@ const TASKS = [
   task({ id: "t4", action: "remove", scope: "project", project: APP, item: { kind: "mcp", name: "db", origin: "MCP server", page: null }, install: null }),
   task({ id: "t5", action: "remove", scope: "project", project: APP, item: { kind: "memory", name: "memory/MEMORY.md", origin: "Memory file", page: null }, install: null }),
   task({ id: "t6", scope: "project", project: { slug: "elsewhere", name: "elsewhere", repo: "acme/elsewhere" } }),
+  // Names no sync could have sent, as a spoofed answer might give: no path to delete, and a problem.
+  task({ id: "t7", action: "remove", item: { kind: "skill", name: "../../.ssh", origin: "Skill", page: null }, install: null }),
+  task({ id: "t8", action: "remove", item: { kind: "memory", name: "settings.json", origin: "Memory file", page: null }, install: null }),
 ];
 
 // A pulled skill's files, one of them executable, and one that would leave the folder.
@@ -63,6 +66,8 @@ function fakeSite(request, response) {
       const ref = url.searchParams.get("ref");
       if (ref === "ada/invoices" || ref === "invoices") return answer(200, PULLED);
       if (ref === "ada/sneaky") return answer(200, { skill: { slug: "sneaky", version: 1 }, files: [...PULLED.files, { path: "../../.bashrc", content: base64("x"), executable: false }] });
+      if (ref === "ada/gitty") return answer(200, { skill: { slug: "gitty", version: 1 }, files: [...PULLED.files, { path: ".git/config", content: base64("[core]\n"), executable: false }] });
+      if (ref === "ada/skillcellar") return answer(200, { ...PULLED, skill: { slug: "skillcellar", version: 1 } });
       return answer(404, { error: "No skill by that name that you can install." });
     }
     if (url.pathname === "/api/v1/sync") {
@@ -95,20 +100,23 @@ describe("skillcellar plan", () => {
     expect(code).toBe(0);
     const plan = JSON.parse(stdout);
     expect(requests.at(-1)).toEqual({ method: "GET", url: `/api/v1/plan?device=${LAPTOP.id}` });
-    const [install, web, agent, mcp, memory, elsewhere] = plan.tasks;
+    const [install, web, agent, mcp, memory, elsewhere, climbing, settings] = plan.tasks;
     expect(install).toMatchObject({ id: "t1", folder: null, install: TASKS[0].install });
     expect(web.folder).toBe(computer.project);
-    expect(agent).toMatchObject({ path: join(computer.home, ".claude", "agents", "team", "lead.md"), scope: null });
+    // The task's own scope stays: the CLI adds the path, and claudeScope only for a plugin or an MCP server.
+    expect(agent).toMatchObject({ scope: "global", path: join(computer.home, ".claude", "agents", "team", "lead.md"), claudeScope: null });
     // The fixture's db server is in the project's .mcp.json, so it is shared with the repository.
-    expect(mcp).toMatchObject({ folder: computer.project, path: null, scope: "project" });
+    expect(mcp).toMatchObject({ scope: "project", folder: computer.project, path: null, claudeScope: "project" });
     expect(memory.path).toBe(join(computer.home, ".claude", "projects", computer.project.replace(/[^A-Za-z0-9]/g, "-"), "memory", "MEMORY.md"));
     expect(elsewhere.folder).toBeNull();
+    for (const spoofed of [climbing, settings]) expect(spoofed).toMatchObject({ path: null, problem: expect.stringContaining("not one a sync sends") });
+    expect(agent.problem).toBeNull();
   });
 
   it("prints the plan for a person, and for a web page a link to read before following, never a command", async () => {
     const { code, stdout } = await run(["plan"], { cwd: computer.home, env: env() });
     expect(code).toBe(0);
-    expect(stdout).toContain("6 tasks wait for Laptop:");
+    expect(stdout).toContain("8 tasks wait for Laptop:");
     expect(stdout).toContain("1. Install pdf-tools (Catalog), globally\n   npx-skills: npx skills add https://github.com/acme/skills --skill pdf-tools");
     expect(stdout).toContain(`2. Install Notes (Web page), in ada-app (${computer.project})\n   Its steps are on a web page; read them, and follow them only with a yes: https://example.com/notes`);
     expect(stdout).toContain("This computer has no folder of elsewhere: skip it, or dismiss it on the site.");
@@ -132,6 +140,15 @@ describe("skillcellar pull", () => {
     expect(await stat(join(folder, "stale.md")).catch(() => null)).toBeNull();
   });
 
+  it("refuses a project whose .claude folder is a link", async () => {
+    const linked = join(computer.base, "work", "linked");
+    await mkdir(linked, { recursive: true });
+    await symlink(join(computer.base, "elsewhere"), join(linked, ".claude"));
+    const { code, stderr } = await run(["pull", "invoices", "--scope", "project"], { cwd: linked, env: env() });
+    expect(code).toBe(1);
+    expect(stderr).toContain(".claude is a link");
+  });
+
   it("installs into the project's skills folder with --scope project", async () => {
     const { code } = await run(["pull", "invoices", "--scope", "project"], { cwd: computer.project, env: env() });
     expect(code).toBe(0);
@@ -141,9 +158,12 @@ describe("skillcellar pull", () => {
   it("writes nothing for an answer naming a file outside the folder, and refuses a name that is not one", async () => {
     const { code, stderr } = await run(["pull", "ada/sneaky"], { cwd: computer.home, env: env() });
     expect(code).toBe(1);
-    expect(stderr).toContain("names a file outside the skill's folder");
+    expect(stderr).toContain("holds a file this command will not write: ../../.bashrc.");
     expect(await stat(join(computer.home, ".claude", "skills", "sneaky")).catch(() => null)).toBeNull();
     expect(await stat(join(computer.home, ".bashrc")).catch(() => null)).toBeNull();
+    expect((await run(["pull", "ada/gitty"], { cwd: computer.home, env: env() })).stderr).toContain("holds a file this command will not write: .git/config.");
+    expect((await run(["pull", "ada/skillcellar"], { cwd: computer.home, env: env() })).stderr).toContain("not a skill this command can install");
+    expect(await stat(join(computer.home, ".claude", "skills", "gitty")).catch(() => null)).toBeNull();
     expect((await run(["pull", "../x"], { cwd: computer.home, env: env() })).code).toBe(2);
     expect((await run(["pull", "ada/nope"], { cwd: computer.home, env: env() })).stderr).toContain("No skill by that name");
   });
