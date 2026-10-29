@@ -5,9 +5,12 @@ import { parseArgs } from "node:util";
 import { ApiError, call } from "./api.mjs";
 import { configPath, readConfig, writeConfig } from "./config.mjs";
 import { findProjects } from "./places.mjs";
+import { describePlan, localPlan } from "./plan.mjs";
 import { findProject } from "./project.mjs";
 import { ask, askSecret, firstLine, interactive } from "./prompt.mjs";
+import { installPulled, PULL_REF_RE, readPulled } from "./pull.mjs";
 import { readJson, scanGlobal, scanProject } from "./scan.mjs";
+import { installSkill, skillFolder, skillState } from "./skill.mjs";
 
 const DEFAULT_SITE = "https://skillcellar.com";
 const VERSION = JSON.parse(await readFile(new URL("../package.json", import.meta.url), "utf8")).version;
@@ -16,17 +19,28 @@ const VERSION = JSON.parse(await readFile(new URL("../package.json", import.meta
 const PROJECTS_PER_SYNC = 299;
 const ITEMS_PER_SYNC = 5000;
 
-const help = () => `skillcellar ${VERSION}: keeps your SkillCellar library's list of what this computer has installed.
+const help = () => `skillcellar ${VERSION}: keeps your SkillCellar library's list of what this computer has installed,
+and hands Claude Code the tasks you queue for it on the site.
 
 Usage:
   skillcellar login [--device <name>] [--site <url>]
       Sign in with an API key from <site>/dashboard/keys, and choose which of your devices this
-      computer is, or name a new one.
+      computer is, or name a new one. Then offers to install Claude Code's skillcellar skill.
   skillcellar sync [--project <name>] [--dry-run]
       Report what this computer has, globally and in every project Claude Code knows: skills,
-      plugins, MCP servers, memory files and agents, by name and hash, in one request.
+      plugins, MCP servers, memory files and agents, by name and hash, in one request. The site
+      closes the tasks it then finds done.
       --project <name>  report only the project you are in, under this name
       --dry-run         print what would be sent, and send nothing
+  skillcellar plan [--json]
+      List the tasks waiting for this computer, each with how to carry it out and, for a project,
+      its folder here.
+  skillcellar pull <username>/<name> [--scope global|project] [--force]
+      Install a skill from the site: one you wrote (<name> alone will do), one you bought, or a free
+      Community skill, into ~/.claude/skills/<name>, or with --scope project into the skills folder
+      of the project you are in. --force replaces a folder of that name.
+  skillcellar skill
+      Install or update the skillcellar skill, which tells Claude Code how to carry out your tasks.
 
 login reads the key from SKILLCELLAR_API_KEY when it is set, else from the terminal or the first
 line piped in. The key and the device are kept in ${configPath()}, written with mode 0600.`;
@@ -74,6 +88,29 @@ async function chooseDevice(site, key, devices, print) {
   return (await call(site, key, "POST", "/api/v1/devices", { name }, VERSION)).device;
 }
 
+/** Claude Code's own folder: CLAUDE_CONFIG_DIR when it is set, else ~/.claude. */
+const claudeFolder = (home) => process.env.CLAUDE_CONFIG_DIR?.trim() || join(home, ".claude");
+
+/** The saved login and its site, for a command that calls the site. */
+async function signedIn() {
+  const config = await readConfig();
+  if (!config) throw new Error("Run skillcellar login first.");
+  const site = siteOrigin(config.site);
+  if (!site) throw new Error(`The saved site, ${config.site}, is not an https address. Run skillcellar login again.`);
+  return { config, site };
+}
+
+/** Offers to install or update the skillcellar skill, which only a yes at the terminal writes. */
+async function offerSkill(print) {
+  const claudeDir = claudeFolder(homedir());
+  const state = await skillState(claudeDir);
+  if (state === "current") return;
+  const verb = state === "missing" ? "Install" : "Update";
+  const yes = interactive() && /^y(es)?$/i.test(await ask(`${verb} the skillcellar skill, so Claude Code can carry out the tasks you queue on the site? It goes in ${skillFolder(claudeDir)}. [y/N] `));
+  if (yes) print(`${verb === "Install" ? "Installed" : "Updated"} the skillcellar skill in ${await installSkill(claudeDir)}.`);
+  else print(`The skillcellar skill is not ${state === "missing" ? "installed" : "up to date"}; run skillcellar skill to ${verb.toLowerCase()} it.`);
+}
+
 async function login(flags, print) {
   const site = siteOrigin(flags.site ?? process.env.SKILLCELLAR_URL ?? DEFAULT_SITE);
   if (!site) throw new UsageError("--site must be an https address, such as https://skillcellar.com, or http on this computer for development.");
@@ -84,6 +121,7 @@ async function login(flags, print) {
   await writeConfig({ site, key, device: { id: device.id, slug: device.slug, name: device.name } });
   const who = library.account?.email ? ` as ${library.account.email}` : "";
   print(`Signed in to ${new URL(site).host}${who}. This computer syncs as ${device.name}.`);
+  await offerSkill(print);
 }
 
 const plural = (n, word, words = `${word}s`) => `${n} ${n === 1 ? word : words}`;
@@ -120,9 +158,15 @@ function summary(payload, result, deviceName) {
  */
 const claudeJsonPath = (home) => (process.env.CLAUDE_CONFIG_DIR?.trim() ? join(process.env.CLAUDE_CONFIG_DIR.trim(), ".claude.json") : join(home, ".claude.json"));
 
+/** The tasks a sync closed, in one line. */
+function closedLine(closed) {
+  const done = closed.map((task) => `${task.action === "remove" ? "removed" : "installed"} ${task.name} ${task.project ? `in ${task.project}` : "globally"}`);
+  return `Closed ${plural(closed.length, "task")}: ${done.join("; ")}.`;
+}
+
 async function sync(flags, print, warn) {
   const home = homedir();
-  const claudeDir = process.env.CLAUDE_CONFIG_DIR?.trim() || join(home, ".claude");
+  const claudeDir = claudeFolder(home);
   const dryRun = flags["dry-run"] === true;
   const config = await readConfig();
   if (!config && !dryRun) throw new Error("Run skillcellar login first.");
@@ -193,6 +237,48 @@ async function sync(flags, print, warn) {
   const result = await call(site, config.key, "POST", "/api/v1/sync", payload, VERSION);
   print(summary(payload, result, config.device.name));
   for (const note of Array.isArray(result.left) ? result.left : []) warn(`Left out ${note}`);
+  if (Array.isArray(result.closed) && result.closed.length) print(closedLine(result.closed));
+  if (result.open > 0) print(`${plural(result.open, "task")} still ${result.open === 1 ? "waits" : "wait"} for ${config.device.name}: run skillcellar plan to see ${result.open === 1 ? "it" : "them"}.`);
+}
+
+/** Prints this computer's open tasks, with each project task's folder here. */
+async function plan(flags, print) {
+  const { config, site } = await signedIn();
+  const answer = await call(site, config.key, "GET", `/api/v1/plan?device=${encodeURIComponent(config.device.id)}`, undefined, VERSION);
+  const home = homedir();
+  const claudeDir = claudeFolder(home);
+  const projects = (answer.tasks ?? []).some((task) => task.project)
+    ? await findProjects({ home, claudeDir, claudeJson: (await readJson(claudeJsonPath(home))) ?? {}, cwd: process.cwd() })
+    : [];
+  // The device's slug as the site has it now: a rename changes the slugs of its folders' projects.
+  const local = await localPlan(answer, { claudeDir, projects, deviceSlug: answer.device?.slug ?? config.device.slug });
+  if (flags.json) print(JSON.stringify(local, null, 2));
+  else for (const line of describePlan(local)) print(line);
+}
+
+/** Installs a skill from the site into the global skills folder, or the project's. */
+async function pull(flags, ref, print) {
+  if (!ref || !PULL_REF_RE.test(ref)) throw new UsageError("Name the skill as <username>/<name>, or <name> for one of your own.");
+  const scope = flags.scope ?? "global";
+  if (scope !== "global" && scope !== "project") throw new UsageError("--scope is global or project.");
+  const { config, site } = await signedIn();
+  const home = homedir();
+  let skills = join(claudeFolder(home), "skills");
+  if (scope === "project") {
+    const here = await findProject(process.cwd(), home);
+    if (!here) throw new UsageError("Run pull --scope project inside the project's folder, not in your home folder.");
+    skills = join(here.root, ".claude", "skills");
+  }
+  const pulled = readPulled(await call(site, config.key, "GET", `/api/v1/pull?ref=${encodeURIComponent(ref)}`, undefined, VERSION));
+  print(`Pulled ${ref}, version ${pulled.version}, into ${await installPulled(skills, pulled, flags.force === true)}.`);
+}
+
+/** Installs or updates the skillcellar skill without asking: the command itself is the yes. */
+async function skill(print) {
+  const claudeDir = claudeFolder(homedir());
+  const state = await skillState(claudeDir);
+  if (state === "current") print(`The skillcellar skill in ${skillFolder(claudeDir)} is up to date.`);
+  else print(`${state === "missing" ? "Installed" : "Updated"} the skillcellar skill in ${await installSkill(claudeDir)}.`);
 }
 
 /**
@@ -221,6 +307,9 @@ export async function main(argv, toOut = console.log, toErr = console.error) {
         device: { type: "string" },
         project: { type: "string" },
         "dry-run": { type: "boolean" },
+        json: { type: "boolean" },
+        scope: { type: "string" },
+        force: { type: "boolean" },
         help: { type: "boolean", short: "h" },
         version: { type: "boolean", short: "v" },
       },
@@ -240,9 +329,14 @@ export async function main(argv, toOut = console.log, toErr = console.error) {
     return flags.help ? 0 : 2;
   }
   try {
-    if (extra.length) throw new UsageError(`Unexpected ${extra.join(" ")}.`);
+    // Only pull takes an argument: the skill it installs.
+    const [ref, ...rest] = command === "pull" ? extra : [undefined, ...extra];
+    if (rest.length) throw new UsageError(`Unexpected ${rest.join(" ")}.`);
     if (command === "login") await login(flags, print);
     else if (command === "sync") await sync(flags, print, warn);
+    else if (command === "plan") await plan(flags, print);
+    else if (command === "pull") await pull(flags, ref, print);
+    else if (command === "skill") await skill(print);
     else throw new UsageError(`Unknown command ${command}.`);
     return 0;
   } catch (error) {

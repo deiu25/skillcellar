@@ -1,12 +1,18 @@
 # skillcellar
 
-Keeps your [SkillCellar](https://skillcellar.com) library's list of what a computer has for Claude Code, globally and in every project: skills, plugins, MCP servers, memory files and agents, by name and hash. Node 20 or later, no dependencies.
+Keeps your [SkillCellar](https://skillcellar.com) library's list of what a computer has for Claude Code, globally and in every project: skills, plugins, MCP servers, memory files and agents, by name and hash. It also hands Claude Code the tasks you queue for that computer on the site. Node 20 or later, no dependencies. Run it with `npx skillcellar <command>`, or install it with `npm install -g skillcellar`.
 
 1. Create an API key at https://skillcellar.com/dashboard/keys, one per computer.
-2. `skillcellar login`: paste the key, then choose which of your devices this computer is, or name a new one. `--device <name>` chooses without asking.
-3. `skillcellar sync`: reports the whole computer in one request: what it has globally, then every project Claude Code knows. Each sync replaces what the last one reported from this computer, so a project you deleted, or one Claude Code no longer lists, leaves this computer's list on the site, and the site once no computer has anything in it; marks you once made by hand on the site stay. `--project <name>`, run inside a project's folder, reports only that project (every checkout of it Claude Code knows) and global, under that name, and leaves the others as they are. `--dry-run` prints what would be sent and sends nothing.
+2. `npx skillcellar login`: paste the key, then choose which of your devices this computer is, or name a new one. `--device <name>` chooses without asking. It then offers to install the skillcellar skill for Claude Code, in `~/.claude/skills/skillcellar`.
+3. `npx skillcellar sync`: reports the whole computer in one request: what it has globally, then every project Claude Code knows. Each sync replaces what the last one reported from this computer, so a project you deleted, or one Claude Code no longer lists, leaves this computer's list on the site, and the site once no computer has anything in it; marks you once made by hand on the site stay. `--project <name>`, run inside a project's folder, reports only that project (every checkout of it Claude Code knows) and global, under that name, and leaves the others as they are. `--dry-run` prints what would be sent and sends nothing. The site then closes the tasks it finds done, and the sync lists them.
 
-Until it is published on npm, run it from this repository: `node cli/bin/skillcellar.mjs <command>`.
+## Tasks
+
+On the site, "Install on…" queues a skill you saved, wrote or bought for one of your devices, globally or in one of its projects, and "Remove from this device" queues a removal. Your own Claude Code carries them out on that computer, on your own Claude subscription:
+
+- `skillcellar skill` installs or updates the skillcellar skill, which tells Claude Code how: sync, read the plan, install or remove each item with its own tools (`npx skills`, `claude plugin`, `claude mcp`, `skillcellar pull`), asking you before it follows a web page's steps, removes anything or uses a secret, then sync again. Ask Claude Code to run your skillcellar tasks.
+- `skillcellar plan [--json]` lists the tasks waiting for this computer, oldest first, each with its install command as the site's install prompt gives it, a web page as a link only, and, worked out on this computer and never sent, the folder of each project task and where a removal's item is.
+- `skillcellar pull <username>/<name>` installs a skill from the site into `~/.claude/skills/<name>`: one you wrote (`<name>` alone will do), one you bought, or a free Community skill, under the rules of its download. `--scope project` installs into the skills folder of the project you are in, and `--force` replaces a folder of that name.
 
 ## What it reads
 
@@ -39,3 +45,7 @@ The project's name is the one you give with `--project`, else its git remote's `
 ## Where it keeps the key
 
 `skillcellar/config.json` in `$XDG_CONFIG_HOME` when that is an absolute path, else in `~/.config` (on Windows, in `%APPDATA%`), written with mode 0600, so that on Linux and macOS only you can read it. `SKILLCELLAR_CONFIG` names another file. `login` takes the key from `SKILLCELLAR_API_KEY` when it is set, else from the terminal, never echoed, or from the first line piped in.
+
+## Licence
+
+MIT, © 2026 Code Art Web Solutions S.R.L. See [LICENSE](LICENSE).

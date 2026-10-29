@@ -1,19 +1,28 @@
 {
   "name": "skillcellar",
-  "version": "0.2.0",
-  "description": "Sync what Claude Code has on this computer (skills, plugins, MCP servers, memory and agents) to your SkillCellar library, by name and hash.",
-  "private": true,
+  "version": "0.3.0",
+  "description": "Sync what Claude Code has on this computer (skills, plugins, MCP servers, memory and agents) to your SkillCellar library, by name and hash, and carry out the install tasks you queue there.",
+  "keywords": [
+    "claude-code",
+    "claude",
+    "skills",
+    "mcp",
+    "agents",
+    "cli"
+  ],
   "type": "module",
   "bin": {
     "skillcellar": "bin/skillcellar.mjs"
   },
   "files": [
     "bin",
-    "src"
+    "src",
+    "skill"
   ],
   "engines": {
     "node": ">=20"
   },
   "homepage": "https://skillcellar.com",
-  "license": "UNLICENSED"
+  "author": "Code Art Web Solutions S.R.L. (https://skillcellar.com)",
+  "license": "MIT"
 }
