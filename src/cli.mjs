@@ -4,6 +4,7 @@ import { join } from "node:path";
 import { parseArgs } from "node:util";
 import { ApiError, call } from "./api.mjs";
 import { parseBackupRepo, runBackup } from "./backup.mjs";
+import { describeCheck } from "./check.mjs";
 import { configPath, readConfig, writeConfig } from "./config.mjs";
 import { findProjects } from "./places.mjs";
 import { describePlan, localPlan } from "./plan.mjs";
@@ -37,6 +38,11 @@ Usage:
   skillcellar plan [--json]
       List the tasks waiting for this computer, each with how to carry it out and, for a project,
       its folder here.
+  skillcellar check [--json]
+      List what this computer has that its source has moved past, as the site last synced it: a
+      skill npx skills installed globally whose folder changed in its repository, a plugin whose
+      marketplace declares another version, a skill from the site that is an older version of
+      it; each with the command that updates it, then what the site cannot check.
   skillcellar pull <username>/<name> [--scope global|project] [--force]
       Install a skill from the site: one you wrote (<name> alone will do), one you bought, or a free
       Community skill, into ~/.claude/skills/<name>, or with --scope project into the skills folder
@@ -285,6 +291,14 @@ async function plan(flags, print) {
   else for (const line of describePlan(local)) print(line);
 }
 
+/** Prints which of this computer's skills and plugins their sources have moved past, as the site checked them. */
+async function check(flags, print) {
+  const { config, site } = await signedIn();
+  const answer = await call(site, config.key, "GET", `/api/v1/check?device=${encodeURIComponent(config.device.id)}`, undefined, VERSION);
+  if (flags.json) print(JSON.stringify(answer, null, 2));
+  else for (const line of describeCheck(answer)) print(line);
+}
+
 /** Installs a skill from the site into the global skills folder, or the project's. */
 async function pull(flags, ref, print) {
   if (!ref || !PULL_REF_RE.test(ref)) throw new UsageError("Name the skill as <username>/<name>, or <name> for one of your own.");
@@ -422,6 +436,7 @@ export async function main(argv, toOut = console.log, toErr = console.error) {
     if (command === "login") await login(flags, print);
     else if (command === "sync") await sync(flags, print, warn);
     else if (command === "plan") await plan(flags, print);
+    else if (command === "check") await check(flags, print);
     else if (command === "pull") await pull(flags, ref, print);
     else if (command === "skill") await skill(print);
     else if (command === "backup") await backup(flags, print, warn);

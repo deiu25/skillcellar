@@ -76,12 +76,17 @@ function lockSource(entry) {
   return rest.length || !owner || !repo ? null : githubRepository(owner, repo);
 }
 
-/** The folder a lock entry's SKILL.md sits in, relative to its repository; null at the root or when odd. */
-function lockFolder(entry) {
+/**
+ * Where a lock entry's SKILL.md sits in its repository: `{ folder }`, null for the repository's
+ * root; or null for an entry whose folder the sync cannot send as it is (odd characters, over 200
+ * characters, or no path at all), which must not pass for the root.
+ */
+export function lockFolder(entry) {
   if (typeof entry?.skillPath !== "string") return null;
   const folder = entry.skillPath.replaceAll("\\", "/").replace(/(^|\/)SKILL\.md$/, "");
+  if (!folder) return { folder: null };
   const segments = folder.split("/");
-  return folder && folder.length <= PATH_MAX && segments.every((s) => SEGMENT_RE.test(s) && s !== "." && s !== "..") ? folder : null;
+  return folder.length <= PATH_MAX && segments.every((s) => SEGMENT_RE.test(s) && s !== "." && s !== "..") ? { folder } : null;
 }
 
 /**
@@ -132,18 +137,21 @@ function lockEntries(lock) {
 
 /**
  * A skill folder as the sync sends it. A folder `npx skills` installed carries what its lock
- * records: the repository, the folder in it and its hash; any other is hashed here.
+ * records: the repository, the folder in it and its hash; any other is hashed here, as is one
+ * whose lock names a folder the sync cannot send, since a tree hash without its folder would be
+ * read as the root's.
  */
 async function skillItem(folder, locked, lockHashKind, tracked) {
   const entry = locked.get(folder.name);
   const source = lockSource(entry);
+  const located = lockFolder(entry);
   const lockHash = lockHashKind === "git-tree" ? entry?.skillFolderHash : entry?.computedHash;
-  if (source && typeof lockHash === "string" && /^[0-9a-f]+$/.test(lockHash) && lockHash.length === (lockHashKind === "git-tree" ? 40 : 64)) {
-    return { kind: "skill", name: folder.name, source, skillPath: lockFolder(entry), hash: lockHash, hashKind: lockHashKind, version: null, tracked };
+  if (source && located && typeof lockHash === "string" && /^[0-9a-f]+$/.test(lockHash) && lockHash.length === (lockHashKind === "git-tree" ? 40 : 64)) {
+    return { kind: "skill", name: folder.name, source, skillPath: located.folder, hash: lockHash, hashKind: lockHashKind, version: null, tracked };
   }
   // A file that cannot be read, or vanished meanwhile, costs only this folder its hash.
   const hash = await folderHash(folder.path).catch(() => null);
-  return { kind: "skill", name: folder.name, source, skillPath: source ? lockFolder(entry) : null, hash, hashKind: hash ? "sha256" : null, version: null, tracked };
+  return { kind: "skill", name: folder.name, source, skillPath: source ? (located?.folder ?? null) : null, hash, hashKind: hash ? "sha256" : null, version: null, tracked };
 }
 
 /** Whether a project's git tracks a file, by its path from the project's root. */

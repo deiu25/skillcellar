@@ -9,6 +9,32 @@ import { LOCK_HASH, makeComputer, PLANTED, run, sessionName, TREE_HASH } from ".
 const KEY = `skc_${"a".repeat(64)}`;
 const REVOKED = `skc_${"b".repeat(64)}`;
 const LAPTOP = { id: "9b8a7c6d-5e4f-4a3b-8c2d-1e0f9a8b7c6d", slug: "laptop", name: "Laptop" };
+const APP = { slug: "ada-app", name: "ada-app", repo: "ada/app" };
+/** What the site's check answers for Laptop: two outdated items, two current, one it cannot tell. */
+const CHECK = {
+  device: LAPTOP,
+  syncedAt: "2026-10-30T19:55:00.000Z",
+  checkedAt: "2026-10-30T20:00:00.000Z",
+  counts: { current: 2, outdated: 2, unknown: 1 },
+  items: [
+    {
+      scope: "global",
+      project: null,
+      kind: "skill",
+      name: "react-components",
+      status: "outdated",
+      installed: TREE_HASH,
+      latest: "6369f4649de69bd6857c9bc3b058a77206009238",
+      source: "https://github.com/google-labs-code/stitch-skills",
+      update: { method: "npx-skills", command: "npx skills update react-components -g" },
+      note: null,
+    },
+    { scope: "global", project: null, kind: "plugin", name: "superpowers@claude-plugins-official", status: "current", installed: "7.0.0", latest: "7.0.0", source: "https://github.com/anthropics/claude-plugins-official", update: null, note: null },
+    { scope: "project", project: APP, kind: "skill", name: "my-notes", status: "outdated", installed: LOCK_HASH, latest: "b".repeat(64), source: null, update: { method: "pull", command: "skillcellar pull my-notes --force --scope project" }, note: null },
+    { scope: "project", project: APP, kind: "skill", name: "neon", status: "unknown", installed: LOCK_HASH, latest: null, source: "https://github.com/neondatabase/agent-skills", update: null, note: "npx skills installed it in a project, which the site cannot compare" },
+    { scope: "project", project: APP, kind: "plugin", name: "app-helper@team", status: "current", installed: "2.1.0", latest: "2.1.0", source: "https://gitlab.com/team/plugins.git", update: null, note: null },
+  ],
+};
 
 let computer;
 let site;
@@ -23,6 +49,10 @@ function fakeSite(request, response) {
     const answer = (status, json) => response.writeHead(status, { "content-type": "application/json" }).end(JSON.stringify(json));
     if (request.headers.authorization !== `Bearer ${KEY}`) return answer(401, { error: "The site refused this API key: it was revoked or mistyped, its account is suspended, or the site could not check it just now." });
     if (request.method === "GET" && request.url === "/api/v1/library") return answer(200, { account: { email: "ada@example.com" }, devices: [LAPTOP] });
+    if (request.method === "GET" && request.url.startsWith("/api/v1/check?")) {
+      received.push(request.url);
+      return new URL(request.url, "http://localhost").searchParams.get("device") === LAPTOP.id ? answer(200, CHECK) : answer(404, { error: "This computer's device is no longer in your account." });
+    }
     if (request.method === "POST" && request.url === "/api/v1/devices") {
       const { name } = JSON.parse(body);
       return name.toLowerCase() === "laptop" ? answer(409, { error: "You have a device with that name.", device: LAPTOP }) : answer(201, { device: { id: "d2", slug: "desk", name } });
@@ -398,6 +428,32 @@ describe("skillcellar login and sync", () => {
     expect(plain.code).toBe(1);
     expect(plain.stderr).toContain("The saved site, http://example.com, is not an https address.");
     expect(received).toEqual([]);
+  });
+});
+
+describe("skillcellar check", () => {
+  it("asks the site about the device it logged in as, and lists what is outdated with its command, then what cannot be checked", async () => {
+    received.length = 0;
+    const { code, stdout } = await run(["check"], { cwd: computer.home, env: env() });
+    expect(code).toBe(0);
+    expect(received).toEqual([`/api/v1/check?device=${LAPTOP.id}`]);
+    const lines = stdout.trimEnd().split("\n");
+    expect(lines[0]).toBe("2 of 5 checked items on Laptop are outdated:");
+    expect(lines).toContain(`1. skill react-components, globally: ${TREE_HASH.slice(0, 7)} here, 6369f46 in https://github.com/google-labs-code/stitch-skills`);
+    expect(lines).toContain("   npx skills update react-components -g");
+    expect(lines).toContain("2. skill my-notes, in ada-app: an older version of the skill on the site");
+    expect(lines).toContain("   skillcellar pull my-notes --force --scope project   (inside ada-app; replaces the folder with the site's latest version)");
+    expect(lines).toContain("2 items are current.");
+    expect(lines).toContain("1 could not be checked:");
+    expect(lines).toContain("- skill neon, in ada-app: npx skills installed it in a project, which the site cannot compare");
+    expect(lines.at(-1)).toBe("As of the last sync, 2026-10-30 19:55 UTC; run skillcellar sync first for the computer as it is now.");
+    expect(stdout).not.toContain("app-helper");
+  });
+
+  it("prints the site's answer as it is with --json", async () => {
+    const { code, stdout } = await run(["check", "--json"], { cwd: computer.home, env: env() });
+    expect(code).toBe(0);
+    expect(JSON.parse(stdout)).toEqual(CHECK);
   });
 });
 
