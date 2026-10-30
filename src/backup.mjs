@@ -421,7 +421,7 @@ const FINDINGS_MAX = 20;
 export function findSecretsIn(files, allowed = []) {
   const findings = [];
   for (const file of files) {
-    if (allowed.some((path) => file.source === path || file.source.endsWith(`/${path}`) || file.source.endsWith(path))) continue;
+    if (allowed.some((path) => file.source === path || file.source.endsWith(`/${path}`))) continue;
     const found = findSecret(file.content.toString("utf8"));
     if (found) findings.push({ ...found, file: file.source });
     if (findings.length >= FINDINGS_MAX) break;

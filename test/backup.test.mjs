@@ -278,6 +278,9 @@ describe("skillcellar backup", () => {
       const allowed = await run(["backup", "--allow", "rules/common/testing.md"], { cwd: laptop.home, env: env(laptop) });
       expect(allowed.stderr).toContain("Backup stopped: 1 file holds what looks like a secret:");
       expect(allowed.stderr).not.toContain("testing.md");
+      // A bare suffix allows nothing: a path is matched whole, or from a folder boundary.
+      const suffix = await run(["backup", "--allow", "md"], { cwd: laptop.home, env: env(laptop) });
+      expect(suffix.stderr).toContain("Backup stopped: 2 files hold what looks like a secret:");
     } finally {
       await writeFile(memory, before);
       await writeFile(claudeMd, claudeBefore);
