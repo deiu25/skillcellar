@@ -26,6 +26,21 @@ function originUrl(root) {
 }
 
 /**
+ * The files a checkout's git tracks, by their path from its root with forward slashes; an empty set
+ * when git is missing or the folder is no checkout. A clone brings these, so a backup leaves them out.
+ */
+export function trackedFiles(root) {
+  return new Promise((done) => {
+    execFile(
+      "git",
+      ["-C", root, "ls-files", "-z"],
+      { timeout: 10_000, maxBuffer: 64 * 1024 * 1024, env: { ...process.env, NoDefaultCurrentDirectoryInExePath: "1" } },
+      (error, stdout) => done(new Set(error ? [] : stdout.split("\0").filter(Boolean))),
+    );
+  });
+}
+
+/**
  * A remote's last two path segments, `owner/repo`, and whether it is a GitHub repository: from an
  * https, ssh or git address, or an scp-style user@host:path whose host has a dot. Anything else, a
  * path on disk or a file: address included, names nothing. Credentials are never read.

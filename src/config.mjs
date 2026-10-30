@@ -14,7 +14,7 @@ export function configPath(env = process.env) {
   return join(base, "skillcellar", "config.json");
 }
 
-/** The saved login, or null before the first one. */
+/** The saved login, or null before the first one. A saved backup repository rides along when it is there. */
 export async function readConfig(path = configPath()) {
   const config = await readJson(path).catch((error) => {
     throw new Error(`${error.message} Run skillcellar login to save it again.`);

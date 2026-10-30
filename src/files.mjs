@@ -1,6 +1,6 @@
 import { createHash } from "node:crypto";
 import { readdir, readFile, realpath, stat } from "node:fs/promises";
-import { join } from "node:path";
+import { join, relative } from "node:path";
 
 // A name the site takes: segments of letters, digits and ._@+-, each starting with a letter or
 // digit, joined by slashes for a file in a folder.
@@ -22,10 +22,13 @@ async function fileHash(path) {
 }
 
 /** A memory file or an agent as the sync sends it: its name and its SHA-256, never its content. */
-async function fileItem(kind, name, path) {
+async function fileItem(kind, name, path, tracked) {
   const hash = await fileHash(path);
-  return { kind, name, source: null, skillPath: null, hash, hashKind: hash ? "sha256" : null, version: null };
+  return { kind, name, source: null, skillPath: null, hash, hashKind: hash ? "sha256" : null, version: null, tracked };
 }
+
+/** Whether a project's git tracks the file: `own` holds the project's root and its tracked paths, or is null outside a project. */
+const trackedBy = (own, path) => (own ? own.tracked.has(relative(own.root, path).split("\\").join("/")) : false);
 
 /**
  * The `.md` files in a folder and, with `deep`, in the folders inside it, by their path from it.
@@ -58,7 +61,7 @@ async function markdownFiles(dir, deep, prefix = "", depth = 0, seen = new Set()
  * Memory files, each named by the label of the folder it comes from and its path there, such as
  * rules/common/testing.md; a single file is named as it is, such as CLAUDE.md.
  */
-export async function memoryItems(sources, skipped) {
+export async function memoryItems(sources, skipped, own = null) {
   const items = [];
   for (const source of sources) {
     const files = source.file
@@ -67,7 +70,7 @@ export async function memoryItems(sources, skipped) {
         : []
       : (await markdownFiles(source.dir, source.deep)).map((file) => ({ name: `${source.name}/${file.name}`, path: file.path }));
     for (const file of files) {
-      if (sendable(file.name)) items.push(await fileItem("memory", file.name, file.path));
+      if (sendable(file.name)) items.push(await fileItem("memory", file.name, file.path, trackedBy(own, file.path)));
       else skipped.push(file.name);
     }
   }
@@ -75,12 +78,15 @@ export async function memoryItems(sources, skipped) {
 }
 
 /** The agents in a folder and the folders inside it, as Claude Code reads them: each `.md` file, by its path from the folder without `.md`. */
-export async function agentItems(dir, skipped) {
+export async function agentItems(dir, skipped, own = null) {
   const items = [];
   for (const file of await markdownFiles(dir, true)) {
     const name = file.name.slice(0, -".md".length);
-    if (sendable(name)) items.push(await fileItem("agent", name, file.path));
+    if (sendable(name)) items.push(await fileItem("agent", name, file.path, trackedBy(own, file.path)));
     else skipped.push(file.name);
   }
   return items;
 }
+
+/** The `.md` files of a folder, for a backup: the same files a sync names, with their paths. */
+export { markdownFiles };

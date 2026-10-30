@@ -4,7 +4,7 @@ import { sessionFolderName } from "./places.mjs";
 import { readJson } from "./scan.mjs";
 
 /** A name's slug as the site makes it: lowercase letters and digits with single hyphens between. */
-const toSlug = (name) =>
+export const toSlug = (name) =>
   name
     .toLowerCase()
     .replace(/[^a-z0-9]+/g, "-")
@@ -12,14 +12,16 @@ const toSlug = (name) =>
     .slice(0, 64)
     .replace(/-+$/, "");
 
+/** A project's slug as the site makes it: its name's, and for a folder with no git remote that followed by the device's. */
+export const projectSlug = (project, deviceSlug) => (project.remote ? toSlug(project.name) : `${toSlug(project.name)}-${deviceSlug}`);
+
 /**
  * The folder on this computer of a task's project, from the projects the sync finds: one with a
  * GitHub repository by that repository, any other by its slug, which for a folder with no git remote
  * ends with this device's. With several checkouts, the first; null when this computer has none.
  */
 export function projectFolder(project, projects, deviceSlug) {
-  const slug = (known) => (known.remote ? toSlug(known.name) : `${toSlug(known.name)}-${deviceSlug}`);
-  const matches = projects.filter((known) => (project.repo ? known.repo === project.repo : slug(known) === project.slug));
+  const matches = projects.filter((known) => (project.repo ? known.repo === project.repo : projectSlug(known, deviceSlug) === project.slug));
   return matches.map((known) => known.root).sort()[0] ?? null;
 }
 
@@ -43,11 +45,11 @@ function inside(base, path) {
 }
 
 /**
- * Whether a removal names an item the way the sync sends it from that place (scan.mjs): a skill,
- * plugin or MCP server by one name, an agent by its path in its folder, and a memory file only from
- * the places the sync reads. A plan naming anything else did not come from a sync of this computer.
+ * Whether a removal or a copy names an item the way the sync sends it from that place (scan.mjs): a
+ * skill, plugin or MCP server by one name, an agent by its path in its folder, and a memory file only
+ * from the places the sync reads. A plan naming anything else did not come from a sync of this computer.
  */
-function sentName(kind, name, project) {
+export function sentName(kind, name, project) {
   if (!SENT_NAME_RE.test(name)) return false;
   if (kind === "agent") return true;
   if (kind !== "memory") return !name.includes("/");
@@ -114,24 +116,44 @@ export async function localPlan(plan, { claudeDir, projects, deviceSlug }) {
 
 const placeOf = (task) => (task.project ? `in ${task.project.name}${task.folder ? ` (${task.folder})` : ""}` : "globally");
 
+/** One line per item a copy still needs: from the backup's files, a command, or the repository a clone brings it with. */
+function copyLines(copy) {
+  return copy.items.map((item) => {
+    const how = item.tracked ? "tracked by the project's git: pull the repository" : item.install ? item.install.command : item.kind === "mcp" ? "from the backup's MCP config (claude mcp add-json)" : "from the backup";
+    return `   - ${item.kind} ${item.name}: ${how}`;
+  });
+}
+
 /** The plan as lines a person reads. */
 export function describePlan(plan) {
   const { tasks } = plan;
   if (!tasks.length) return [`Nothing waits for ${plan.device.name}.`];
   const lines = [`${tasks.length === 1 ? "1 task waits" : `${tasks.length} tasks wait`} for ${plan.device.name}:`, ""];
   tasks.forEach((task, index) => {
-    const verb = task.action === "remove" ? "Remove" : "Install";
-    lines.push(`${index + 1}. ${verb} ${task.item.name} (${task.item.origin}), ${placeOf(task)}`);
+    const verb = task.action === "remove" ? "Remove" : task.action === "copy" ? "Copy" : "Install";
+    const what = task.item ? `${task.item.name} (${task.item.origin})` : `everything from ${task.copy?.from.device.name ?? "another device"}`;
+    lines.push(`${index + 1}. ${verb} ${what}${task.action === "copy" && task.item ? ` from ${task.copy?.from.device.name ?? "another device"}` : ""}, ${placeOf(task)}`);
     const detail = [];
-    if (task.project && !task.folder) detail.push(`This computer has no folder of ${task.project.name}: skip it, or dismiss it on the site.`);
+    if (task.project && !task.folder) {
+      detail.push(
+        task.action === "copy"
+          ? `This computer has no folder of ${task.project.name}: clone it, then run skillcellar restore from inside it; or dismiss it on the site.`
+          : `This computer has no folder of ${task.project.name}: skip it, or dismiss it on the site.`,
+      );
+    }
     else if (task.problem) detail.push(`Cannot be carried out: ${task.problem}`);
     else if (task.action === "remove") {
       if (task.path) detail.push(`Path: ${task.path}`);
       if (task.claudeScope) detail.push(`--scope ${task.claudeScope}`);
+    } else if (task.action === "copy" && task.copy) {
+      const { from, items } = task.copy;
+      detail.push(from.backup ? `Backup: ${from.backup.repo} at ${from.backup.commit.slice(0, 7)}, ${from.path}; run skillcellar restore` : `No backup of ${from.device.name} yet: run skillcellar backup there first.`);
+      detail.push(items.length ? `${items.length === 1 ? "1 item" : `${items.length} items`} left to copy:` : "Nothing left to copy: the next sync closes it.");
     } else if (task.link) detail.push(`Its steps are on a web page; read them, and follow them only with a yes: ${task.link}`);
     else if (task.install) detail.push(`${task.install.method}: ${task.install.command}`);
-    if (task.item.page && !task.link) detail.push(`Page: ${task.item.page}`);
+    if (task.item?.page && !task.link) detail.push(`Page: ${task.item.page}`);
     lines.push(...detail.map((line) => `   ${line}`));
+    if (task.action === "copy" && task.copy && !(task.project && !task.folder)) lines.push(...copyLines(task.copy));
   });
   lines.push("", "Ask Claude Code to carry them out with the skillcellar skill, or do them yourself, then run skillcellar sync.");
   return lines;

@@ -100,6 +100,7 @@ describe("skillcellar sync --dry-run", () => {
       hash: TREE_HASH,
       hashKind: "git-tree",
       version: null,
+      tracked: false,
     });
     // A marketplace of local folders is named, never located.
     expect(global.items[2]).toMatchObject({ source: null, hashKind: "version", version: "58267944f921" });
@@ -115,8 +116,8 @@ describe("skillcellar sync --dry-run", () => {
 
     expect(app).toMatchObject({ scope: "project", project: { name: "Ada/App", repo: "ada/app", remote: true } });
     expect(app.items.slice(0, 2)).toEqual([
-      { kind: "skill", name: "neon", source: "https://github.com/neondatabase/agent-skills", skillPath: "skills/neon", hash: LOCK_HASH, hashKind: "sha256", version: null },
-      { kind: "plugin", name: "app-helper@team", source: "https://gitlab.com/team/plugins.git", skillPath: null, hash: null, hashKind: "version", version: "2.1.0" },
+      { kind: "skill", name: "neon", source: "https://github.com/neondatabase/agent-skills", skillPath: "skills/neon", hash: LOCK_HASH, hashKind: "sha256", version: null, tracked: false },
+      { kind: "plugin", name: "app-helper@team", source: "https://gitlab.com/team/plugins.git", skillPath: null, hash: null, hashKind: "version", version: "2.1.0", tracked: false },
     ]);
     expect(names(app).slice(2)).toEqual(["mcp:db", "mcp:figma", "memory:CLAUDE.md", "memory:AGENTS.md", "memory:rules/api.md", "memory:memory/MEMORY.md", "agent:migrator"]);
     expect(app.items.filter((item) => item.kind === "mcp").map((item) => item.target)).toEqual(["uvx mcp-server-postgres", "http://127.0.0.1:3845/mcp"]);
@@ -124,6 +125,18 @@ describe("skillcellar sync --dry-run", () => {
     // A folder with no git remote, which Claude Code knows only from a session, is this computer's own.
     expect(notes).toMatchObject({ scope: "project", project: { name: "notes", repo: null, remote: false } });
     expect(names(notes)).toEqual(["memory:CLAUDE.md"]);
+  });
+
+  it("marks the project files its git tracks, which a clone brings and a backup leaves out", async () => {
+    const other = await another(async (computer) => {
+      const commit = (...args) => new Promise((done, fail) => execFile("git", ["-C", computer.project, "-c", "user.name=Ada", "-c", "user.email=ada@example.com", ...args], (error) => (error ? fail(error) : done())));
+      await commit("add", "CLAUDE.md", ".claude/skills/neon/SKILL.md");
+      await commit("commit", "--quiet", "-m", "tracked");
+    });
+    const { stdout } = await run(["sync", "--dry-run"], { cwd: other.home, env: { HOME: other.home } });
+    const [global, app] = JSON.parse(stdout).places;
+    expect(global.items.every((item) => item.tracked === false)).toBe(true);
+    expect(app.items.filter((item) => item.tracked).map((item) => `${item.kind}:${item.name}`)).toEqual(["skill:neon", "memory:CLAUDE.md"]);
   });
 
   it("sends no path, file content, environment or header value, argument, query or credentials", async () => {

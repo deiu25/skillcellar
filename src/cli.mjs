@@ -3,12 +3,14 @@ import { homedir, hostname } from "node:os";
 import { join } from "node:path";
 import { parseArgs } from "node:util";
 import { ApiError, call } from "./api.mjs";
+import { parseBackupRepo, runBackup } from "./backup.mjs";
 import { configPath, readConfig, writeConfig } from "./config.mjs";
 import { findProjects } from "./places.mjs";
 import { describePlan, localPlan } from "./plan.mjs";
-import { findProject } from "./project.mjs";
+import { findProject, trackedFiles } from "./project.mjs";
 import { ask, askSecret, firstLine, interactive } from "./prompt.mjs";
 import { checkProjectSkills, installPulled, PULL_REF_RE, readPulled } from "./pull.mjs";
+import { runRestore } from "./restore.mjs";
 import { readJson, scanGlobal, scanProject } from "./scan.mjs";
 import { installSkill, skillFolder, skillState } from "./skill.mjs";
 
@@ -41,6 +43,18 @@ Usage:
       of the project you are in. --force replaces a folder of that name.
   skillcellar skill
       Install or update the skillcellar skill, which tells Claude Code how to carry out your tasks.
+  skillcellar backup [--repo <owner>/<repo>] [--ssh] [--allow <file>] [--dry-run]
+      Push this computer's memory files, rules, agents, MCP config (every env and header value,
+      address credential and key-like argument replaced by a \${NAME} placeholder) and skills'
+      source files to a private GitHub repository you own, with your own git. It stops on anything
+      that looks like a secret and refuses a public repository. --repo is remembered; --ssh clones
+      and pushes over SSH; --allow <file> pushes a file you have read despite a finding in it;
+      --dry-run lists what would go.
+  skillcellar restore [--from <device>] [--repo <owner>/<repo>] [--ssh] [--force] [--dry-run]
+      Carry out the copy tasks waiting for this computer: fetch the other computer's backup, write
+      its skills, memory files and agents into place, and list the commands left to run. A backup
+      in a repository this computer does not back up to is taken only with --repo, or a yes at the
+      terminal. --force replaces a folder or file that is there already.
 
 login reads the key from SKILLCELLAR_API_KEY when it is set, else from the terminal or the first
 line piped in. The key and the device are kept in ${configPath()}, written with mode 0600.`;
@@ -118,7 +132,10 @@ async function login(flags, print) {
   if (!/^[A-Za-z0-9_]{1,200}$/.test(key)) throw new Error(`That is not an API key. Create one at ${site}/dashboard/keys.`);
   const library = await call(site, key, "GET", "/api/v1/library", undefined, VERSION);
   const device = flags.device !== undefined ? await namedDevice(site, key, flags.device) : await chooseDevice(site, key, library.devices ?? [], print);
-  await writeConfig({ site, key, device: { id: device.id, slug: device.slug, name: device.name } });
+  // A backup repository remembered for this site stays remembered across sign-ins.
+  const earlier = await readConfig().catch(() => null);
+  const backup = earlier?.site === site && earlier.backup ? { backup: earlier.backup } : {};
+  await writeConfig({ site, key, device: { id: device.id, slug: device.slug, name: device.name }, ...backup });
   const who = library.account?.email ? ` as ${library.account.email}` : "";
   print(`Signed in to ${new URL(site).host}${who}. This computer syncs as ${device.name}.`);
   await offerSkill(print);
@@ -163,7 +180,8 @@ const identity = (project) => project.repo ?? project.name.toLowerCase();
 
 /** The tasks a sync closed, in one line. */
 function closedLine(closed) {
-  const done = closed.map((task) => `${task.action === "remove" ? "removed" : "installed"} ${task.name} ${task.project ? `in ${task.project}` : "globally"}`);
+  const verb = (task) => (task.action === "remove" ? "removed" : task.action === "copy" ? "copied" : "installed");
+  const done = closed.map((task) => `${verb(task)} ${task.name ?? "everything"} ${task.project ? `in ${task.project}` : "globally"}`);
   return `Closed ${plural(closed.length, "task")}: ${done.join("; ")}.`;
 }
 
@@ -205,7 +223,7 @@ async function sync(flags, print, warn) {
     }
     let scanned;
     try {
-      scanned = await scanProject({ root: project.root, folders: [...project.folders], claudeDir, claudeJson });
+      scanned = await scanProject({ root: project.root, folders: [...project.folders], claudeDir, claudeJson, tracked: await trackedFiles(project.root) });
     } catch (error) {
       // One project's broken file stops only that project in a sync of the whole computer.
       if (!whole) throw error;
@@ -260,9 +278,7 @@ async function plan(flags, print) {
   const answer = await call(site, config.key, "GET", `/api/v1/plan?device=${encodeURIComponent(config.device.id)}`, undefined, VERSION);
   const home = homedir();
   const claudeDir = claudeFolder(home);
-  const projects = (answer.tasks ?? []).some((task) => task.project)
-    ? await findProjects({ home, claudeDir, claudeJson: (await readJson(claudeJsonPath(home))) ?? {}, cwd: process.cwd() })
-    : [];
+  const projects = (answer.tasks ?? []).some((task) => task.project) ? await knownProjects(home, claudeDir) : [];
   // The device's slug as the site has it now: a rename changes the slugs of its folders' projects.
   const local = await localPlan(answer, { claudeDir, projects, deviceSlug: answer.device?.slug ?? config.device.slug });
   if (flags.json) print(JSON.stringify(local, null, 2));
@@ -287,6 +303,57 @@ async function pull(flags, ref, print) {
   print(`Pulled ${ref}, version ${pulled.version}, into ${await installPulled(skills, pulled, flags.force === true)}.`);
 }
 
+/** This computer's projects, as the sync finds them. */
+async function knownProjects(home, claudeDir) {
+  return findProjects({ home, claudeDir, claudeJson: (await readJson(claudeJsonPath(home))) ?? {}, cwd: process.cwd() });
+}
+
+/**
+ * Backs up this computer to a private GitHub repository the user owns, with their own git, and
+ * reports the commit to the site. The repository is remembered from one run to the next.
+ */
+async function backup(flags, print, warn) {
+  const home = homedir();
+  const claudeDir = claudeFolder(home);
+  const dryRun = flags["dry-run"] === true;
+  const config = await readConfig();
+  if (!config && !dryRun) throw new Error("Run skillcellar login first.");
+  const site = config ? siteOrigin(config.site) : null;
+  if (config && !site) throw new Error(`The saved site, ${config.site}, is not an https address. Run skillcellar login again.`);
+  if (!(await stat(claudeDir).catch(() => null))?.isDirectory()) {
+    throw new Error(`There is no Claude Code folder at ${claudeDir}. Set CLAUDE_CONFIG_DIR to the one Claude Code uses.`);
+  }
+  const repoValue = flags.repo ?? config?.backup?.repo;
+  if (repoValue === undefined) throw new UsageError("Name the private repository the backup goes to with --repo <owner>/<repo>, once; it is remembered.");
+  const repo = parseBackupRepo(repoValue, flags.ssh === true || (flags.repo === undefined && config?.backup?.ssh === true));
+  if (!repo) throw new UsageError("--repo takes a GitHub repository as <owner>/<repo>, its https address, or its git@github.com address.");
+  // The device's slug as the site has it now: a rename changes the folder the backup goes under.
+  const device = config
+    ? ((await call(site, config.key, "GET", `/api/v1/plan?device=${encodeURIComponent(config.device.id)}`, undefined, VERSION)).device ?? config.device)
+    : { id: null, slug: "this-computer", name: "this computer" };
+  const claudeJson = (await readJson(claudeJsonPath(home))) ?? {};
+  const projects = await knownProjects(home, claudeDir);
+  const allowed = (Array.isArray(flags.allow) ? flags.allow : []).map((path) => path.trim()).filter(Boolean);
+  // The repository is remembered as soon as a push has gone through, whatever the site answers after.
+  const remember = () => (config ? writeConfig({ ...config, device: { id: device.id, slug: device.slug, name: device.name }, backup: { repo: repo.name, ssh: repo.ssh } }) : Promise.resolve());
+  const commit = await runBackup({ repo, device, claudeDir, claudeJson, projects, trackedOf: trackedFiles, version: VERSION, dryRun, allowed, print, onPushed: remember });
+  if (dryRun || !commit) return;
+  const recorded = await call(site, config.key, "POST", "/api/v1/backup", { device: device.id, repo: repo.name, commit }, VERSION);
+  const slug = recorded.device?.slug ?? device.slug;
+  if (slug !== device.slug) warn(`The site now calls this computer ${recorded.device.name}; the next backup goes under devices/${slug}.`);
+}
+
+/** Carries out this computer's copy tasks from the other computers' backups. */
+async function restore(flags, print, warn) {
+  const { config, site } = await signedIn();
+  const home = homedir();
+  const claudeDir = claudeFolder(home);
+  const answer = await call(site, config.key, "GET", `/api/v1/plan?device=${encodeURIComponent(config.device.id)}`, undefined, VERSION);
+  const projects = (answer.tasks ?? []).some((task) => task.project) ? await knownProjects(home, claudeDir) : [];
+  const plan = await localPlan(answer, { claudeDir, projects, deviceSlug: answer.device?.slug ?? config.device.slug });
+  await runRestore({ plan, claudeDir, config, flags, version: VERSION, print, warn });
+}
+
 /** Installs or updates the skillcellar skill without asking: the command itself is the yes. */
 async function skill(print) {
   const claudeDir = claudeFolder(homedir());
@@ -296,14 +363,16 @@ async function skill(print) {
 }
 
 /**
- * Text as the terminal gets it: without control characters, which a site's answer or a folder's
- * name could use to move the cursor or recolour what follows. Line breaks and tabs stay.
+ * Text as the terminal gets it: without control or format characters, which a site's answer, a
+ * folder's name or a backup's file could use to move the cursor, recolour or reorder what follows.
+ * Line breaks and tabs stay.
  */
+const FORMAT_RE = /\p{Cf}|[\u2028\u2029]/u;
 const plain = (text) =>
   Array.from(String(text))
     .filter((char) => {
       const code = char.codePointAt(0);
-      return code === 9 || code === 10 || (code >= 32 && code !== 127 && (code < 128 || code >= 160));
+      return code === 9 || code === 10 || (code >= 32 && code !== 127 && (code < 128 || code >= 160) && !FORMAT_RE.test(char));
     })
     .join("");
 
@@ -324,6 +393,10 @@ export async function main(argv, toOut = console.log, toErr = console.error) {
         json: { type: "boolean" },
         scope: { type: "string" },
         force: { type: "boolean" },
+        repo: { type: "string" },
+        ssh: { type: "boolean" },
+        from: { type: "string" },
+        allow: { type: "string", multiple: true },
         help: { type: "boolean", short: "h" },
         version: { type: "boolean", short: "v" },
       },
@@ -351,6 +424,8 @@ export async function main(argv, toOut = console.log, toErr = console.error) {
     else if (command === "plan") await plan(flags, print);
     else if (command === "pull") await pull(flags, ref, print);
     else if (command === "skill") await skill(print);
+    else if (command === "backup") await backup(flags, print, warn);
+    else if (command === "restore") await restore(flags, print, warn);
     else throw new UsageError(`Unknown command ${command}.`);
     return 0;
   } catch (error) {

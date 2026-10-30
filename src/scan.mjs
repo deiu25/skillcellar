@@ -1,5 +1,5 @@
 import { readdir, readFile, realpath, stat } from "node:fs/promises";
-import { join } from "node:path";
+import { join, relative } from "node:path";
 import { agentItems, memoryItems } from "./files.mjs";
 import { folderHash } from "./hash.mjs";
 import { mcpItems } from "./mcp.mjs";
@@ -134,19 +134,22 @@ function lockEntries(lock) {
  * A skill folder as the sync sends it. A folder `npx skills` installed carries what its lock
  * records: the repository, the folder in it and its hash; any other is hashed here.
  */
-async function skillItem(folder, locked, lockHashKind) {
+async function skillItem(folder, locked, lockHashKind, tracked) {
   const entry = locked.get(folder.name);
   const source = lockSource(entry);
   const lockHash = lockHashKind === "git-tree" ? entry?.skillFolderHash : entry?.computedHash;
   if (source && typeof lockHash === "string" && /^[0-9a-f]+$/.test(lockHash) && lockHash.length === (lockHashKind === "git-tree" ? 40 : 64)) {
-    return { kind: "skill", name: folder.name, source, skillPath: lockFolder(entry), hash: lockHash, hashKind: lockHashKind, version: null };
+    return { kind: "skill", name: folder.name, source, skillPath: lockFolder(entry), hash: lockHash, hashKind: lockHashKind, version: null, tracked };
   }
   // A file that cannot be read, or vanished meanwhile, costs only this folder its hash.
   const hash = await folderHash(folder.path).catch(() => null);
-  return { kind: "skill", name: folder.name, source, skillPath: source ? lockFolder(entry) : null, hash, hashKind: hash ? "sha256" : null, version: null };
+  return { kind: "skill", name: folder.name, source, skillPath: source ? lockFolder(entry) : null, hash, hashKind: hash ? "sha256" : null, version: null, tracked };
 }
 
-async function skillItems(dir, lock, lockHashKind, skipped) {
+/** Whether a project's git tracks a file, by its path from the project's root. */
+export const isTracked = (tracked, root, path) => tracked.has(relative(root, path).split("\\").join("/"));
+
+async function skillItems(dir, lock, lockHashKind, skipped, trackedIn = null) {
   const items = [];
   const locked = lockEntries(lock);
   for (const folder of await skillFolders(dir)) {
@@ -154,7 +157,9 @@ async function skillItems(dir, lock, lockHashKind, skipped) {
       skipped.push(folder.name);
       continue;
     }
-    items.push(await skillItem(folder, locked, lockHashKind));
+    // A skill is the project's own when its SKILL.md is.
+    const tracked = trackedIn ? isTracked(trackedIn.tracked, trackedIn.root, join(folder.path, "SKILL.md")) : false;
+    items.push(await skillItem(folder, locked, lockHashKind, tracked));
   }
   return items;
 }
@@ -203,6 +208,7 @@ async function pluginItems(claudeDir, projectFolders, skipped) {
       hash: null,
       hashKind: version ? "version" : null,
       version,
+      tracked: false,
     });
   }
   return items.sort(byName);
@@ -255,14 +261,15 @@ export async function scanGlobal({ home, claudeDir, claudeJson }) {
  * CLAUDE.md, AGENTS.md and rules, the session memory of each folder Claude Code ran in, and its
  * agents.
  */
-export async function scanProject({ root, folders = [root], claudeDir, claudeJson }) {
+export async function scanProject({ root, folders = [root], claudeDir, claudeJson, tracked = new Set() }) {
   const skipped = [];
   const lock = await readJson(join(root, "skills-lock.json"));
   const mcpJson = await readJson(join(root, ".mcp.json"));
+  const own = { tracked, root };
   const items = [
-    ...(await skillItems(join(root, ".claude", "skills"), lock, "sha256", skipped)),
+    ...(await skillItems(join(root, ".claude", "skills"), lock, "sha256", skipped, own)),
     ...(await pluginItems(claudeDir, [root, ...folders], skipped)),
-    ...mcpItems(mcpJson?.mcpServers, skipped),
+    ...mcpItems(mcpJson?.mcpServers, skipped).map((item) => ({ ...item, tracked: tracked.has(".mcp.json") })),
     ...folders.flatMap((folder) => mcpItems(claudeJson?.projects?.[folder]?.mcpServers, skipped)),
     ...(await memoryItems(
       [
@@ -274,8 +281,9 @@ export async function scanProject({ root, folders = [root], claudeDir, claudeJso
         ...[...new Set([root, ...folders])].map((folder) => ({ name: "memory", dir: join(claudeDir, "projects", sessionFolderName(folder), "memory"), deep: false })),
       ],
       skipped,
+      own,
     )),
-    ...(await agentItems(join(root, ".claude", "agents"), skipped)),
+    ...(await agentItems(join(root, ".claude", "agents"), skipped, own)),
   ];
   return { items: distinct(items), skipped };
 }

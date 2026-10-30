@@ -89,7 +89,7 @@ export function mcpItem(name, server) {
   } else {
     return null;
   }
-  return { kind: "mcp", name, source: null, skillPath: null, hash: null, hashKind: null, version: null, transport, target };
+  return { kind: "mcp", name, source: null, skillPath: null, hash: null, hashKind: null, version: null, transport, target, tracked: false };
 }
 
 /** The MCP servers of one `mcpServers` object, by name; the names it cannot send go to `skipped`. */
