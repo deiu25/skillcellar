@@ -191,14 +191,15 @@ describe("skillcellar backup", () => {
     expect(limited.stderr).toContain("GitHub did not say whether ada/limited is private (it answered 403)");
     const blank = await run(["backup", "--repo", "ada/blank"], { cwd: laptop.home, env: env(laptop) });
     expect(blank.stderr).toContain("GitHub did not answer as GitHub does about ada/blank");
+    await expect(treeOf("public")).rejects.toThrow();
+    expect(await stat(join(laptop.home, ".config", "skillcellar", "backups")).catch(() => null)).toBeNull();
     // Without NODE_ENV=test the stand-ins are ignored: the real GitHub is asked about ada/public, which
     // only the stand-in calls public, so whatever the network answers, that refusal cannot be the stand-in's.
+    // GitHub's own 404 reads as private, so this run may get as far as a clone that fails: it proves only the refusal.
     const real = await run(["backup", "--repo", "ada/public"], { cwd: laptop.home, env: { ...env(laptop), NODE_ENV: "production" } });
     expect(real.code).toBe(1);
     expect(real.stderr).not.toContain("ada/public is public on GitHub");
-    
     await expect(treeOf("public")).rejects.toThrow();
-    expect(await stat(join(laptop.home, ".config", "skillcellar", "backups")).catch(() => null)).toBeNull();
     expect(requests.some((request) => request.url === "/api/v1/backup")).toBe(false);
   });
 
