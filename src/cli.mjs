@@ -8,6 +8,7 @@ import { describeCheck } from "./check.mjs";
 import { configPath, readConfig, writeConfig } from "./config.mjs";
 import { findProjects } from "./places.mjs";
 import { describePlan, localPlan } from "./plan.mjs";
+import { applyPlaybook, cautionLine, describeStatus, readPlaybook } from "./playbook.mjs";
 import { findProject, trackedFiles } from "./project.mjs";
 import { ask, askSecret, firstLine, interactive } from "./prompt.mjs";
 import { checkProjectSkills, installPulled, PULL_REF_RE, readPulled } from "./pull.mjs";
@@ -47,6 +48,19 @@ Usage:
       Install a skill from the site: one you wrote (<name> alone will do), one you bought, or a free
       Community skill, into ~/.claude/skills/<name>, or with --scope project into the skills folder
       of the project you are in. --force replaces a folder of that name.
+  skillcellar playbook apply <username>/<name> [--global] [--dry-run] [--force] [--yes]
+      Apply a playbook: one of yours (<name> alone will do) or one published in Community. Writes
+      its skill into the project's .claude/skills/playbook-<name>, or ~/.claude/skills with --global,
+      pulls the skills it uses from the site that this computer lacks, and prints an install prompt
+      for the ones from elsewhere, whose installers it never runs. It writes nothing outside those
+      skills folders, and keeps a folder that is there already unless you add --force. Someone
+      else's playbook writes only after a yes at the terminal, or with --yes.
+      --dry-run         list the files it would write, and write nothing
+      --yes             write someone else's playbook without asking, once you have read what it writes
+  skillcellar playbook status <username>/<name> [--global] [--json]
+      List which of a playbook's skills this computer has, in the project you are in and globally
+      (only globally with --global): installed, outdated with the command that updates it, or
+      missing with how to install it. It reads this computer as sync does, and the site keeps none of it.
   skillcellar skill
       Install or update the skillcellar skill, which tells Claude Code how to carry out your tasks.
   skillcellar backup [--repo <owner>/<repo>] [--ssh] [--allow <file>] [--dry-run]
@@ -110,6 +124,13 @@ async function chooseDevice(site, key, devices, print) {
 
 /** Claude Code's own folder: CLAUDE_CONFIG_DIR when it is set, else ~/.claude. */
 const claudeFolder = (home) => process.env.CLAUDE_CONFIG_DIR?.trim() || join(home, ".claude");
+
+/** Stops a command that reads this computer when Claude Code's folder is not there: read from the wrong one, it would find nothing. */
+async function checkClaudeFolder(claudeDir) {
+  if (!(await stat(claudeDir).catch(() => null))?.isDirectory()) {
+    throw new Error(`There is no Claude Code folder at ${claudeDir}. Set CLAUDE_CONFIG_DIR to the one Claude Code uses.`);
+  }
+}
 
 /** The saved login and its site, for a command that calls the site. */
 async function signedIn() {
@@ -200,9 +221,7 @@ async function sync(flags, print, warn) {
   const site = config ? siteOrigin(config.site) : null;
   if (config && !site) throw new Error(`The saved site, ${config.site}, is not an https address. Run skillcellar login again.`);
   // Read from the wrong folder, a sync would report nothing and remove what the last one reported.
-  if (!(await stat(claudeDir).catch(() => null))?.isDirectory()) {
-    throw new Error(`There is no Claude Code folder at ${claudeDir}. Set CLAUDE_CONFIG_DIR to the one Claude Code uses.`);
-  }
+  await checkClaudeFolder(claudeDir);
 
   const claudeJson = (await readJson(claudeJsonPath(home))) ?? {};
   const cwd = process.cwd();
@@ -317,6 +336,56 @@ async function pull(flags, ref, print) {
   print(`Pulled ${ref}, version ${pulled.version}, into ${await installPulled(skills, pulled, flags.force === true)}.`);
 }
 
+/**
+ * Applies a playbook to the project the command runs in, or globally, or prints where this
+ * computer stands with it. Either way the site checks it against what this computer has now,
+ * scanned as a sync scans it, and keeps none of it.
+ */
+async function playbook(flags, action, ref, print, warn) {
+  if (action !== "apply" && action !== "status") throw new UsageError("Run playbook apply <username>/<name>, or playbook status <username>/<name>.");
+  if (!ref || !PULL_REF_RE.test(ref)) throw new UsageError("Name the playbook as <username>/<name>, or <name> for one of your own.");
+  const { config, site } = await signedIn();
+  const home = homedir();
+  const claudeDir = claudeFolder(home);
+  await checkClaudeFolder(claudeDir);
+  const here = flags.global === true ? null : await findProject(process.cwd(), home);
+  if (action === "apply" && flags.global !== true && !here) throw new UsageError("Run playbook apply inside the project's folder, or add --global to apply it in ~/.claude/skills.");
+  if (action === "apply" && here) await checkProjectSkills(here.root);
+
+  const claudeJson = (await readJson(claudeJsonPath(home))) ?? {};
+  const global = await scanGlobal({ home, claudeDir, claudeJson });
+  // The project as a sync reads it: every folder in it Claude Code ran in, as well as this one.
+  const known = here ? (await findProjects({ home, claudeDir, claudeJson, cwd: process.cwd() })).find((entry) => entry.root === here.root) : null;
+  const folders = here ? [...new Set([here.root, ...(known?.folders ?? []), process.cwd()])] : [];
+  const project = here ? await scanProject({ root: here.root, folders, claudeDir, claudeJson, tracked: await trackedFiles(here.root) }) : null;
+  const body = { ref, global: global.items, project: project?.items ?? null, updates: action === "status" };
+  const answer = readPlaybook(await call(site, config.key, "POST", "/api/v1/playbook", body, VERSION));
+
+  if (action === "status") {
+    if (flags.json) print(JSON.stringify(answer, null, 2));
+    else for (const line of describeStatus(answer, here?.name ?? null)) print(line);
+    return;
+  }
+  const caution = cautionLine(answer);
+  if (caution) warn(caution);
+  const skills = here ? join(here.root, ".claude", "skills") : join(claudeDir, "skills");
+  const fetchPull = (pullRef) => call(site, config.key, "GET", `/api/v1/pull?ref=${encodeURIComponent(pullRef)}`, undefined, VERSION);
+  // Someone else's playbook writes what its author chose, scripts included: only after a yes.
+  const confirm = answer.playbook?.own
+    ? null
+    : async (files) => {
+        if (flags.yes === true) return true;
+        if (!interactive()) throw new UsageError("This playbook is someone else's: read what --dry-run lists, then run apply again with --yes.");
+        print(`It would write ${files.length === 1 ? "1 file" : `${files.length} files`}:`);
+        for (const { path, executable } of files) print(`  ${path}${executable ? " (a program it can run)" : ""}`);
+        return /^y(es)?$/i.test(await ask("Write them? [y/N] "));
+      };
+  const { lines, failed } = await applyPlaybook({ answer, skills, force: flags.force === true, dryRun: flags["dry-run"] === true, fetchPull, confirm });
+  for (const line of lines) print(line);
+  for (const note of failed) warn(`Not written: ${note}`);
+  if (failed.length) throw new Error(`${failed.length === 1 ? "1 skill was" : `${failed.length} skills were`} not written; run playbook apply again once the reason above is fixed.`);
+}
+
 /** This computer's projects, as the sync finds them. */
 async function knownProjects(home, claudeDir) {
   return findProjects({ home, claudeDir, claudeJson: (await readJson(claudeJsonPath(home))) ?? {}, cwd: process.cwd() });
@@ -334,9 +403,7 @@ async function backup(flags, print, warn) {
   if (!config && !dryRun) throw new Error("Run skillcellar login first.");
   const site = config ? siteOrigin(config.site) : null;
   if (config && !site) throw new Error(`The saved site, ${config.site}, is not an https address. Run skillcellar login again.`);
-  if (!(await stat(claudeDir).catch(() => null))?.isDirectory()) {
-    throw new Error(`There is no Claude Code folder at ${claudeDir}. Set CLAUDE_CONFIG_DIR to the one Claude Code uses.`);
-  }
+  await checkClaudeFolder(claudeDir);
   const repoValue = flags.repo ?? config?.backup?.repo;
   if (repoValue === undefined) throw new UsageError("Name the private repository the backup goes to with --repo <owner>/<repo>, once; it is remembered.");
   const repo = parseBackupRepo(repoValue, flags.ssh === true || (flags.repo === undefined && config?.backup?.ssh === true));
@@ -407,6 +474,8 @@ export async function main(argv, toOut = console.log, toErr = console.error) {
         json: { type: "boolean" },
         scope: { type: "string" },
         force: { type: "boolean" },
+        global: { type: "boolean" },
+        yes: { type: "boolean" },
         repo: { type: "string" },
         ssh: { type: "boolean" },
         from: { type: "string" },
@@ -430,14 +499,15 @@ export async function main(argv, toOut = console.log, toErr = console.error) {
     return flags.help ? 0 : 2;
   }
   try {
-    // Only pull takes an argument: the skill it installs.
-    const [ref, ...rest] = command === "pull" ? extra : [undefined, ...extra];
+    // Only pull takes an argument, the skill it installs, and playbook two: what to do, and with which playbook.
+    const [action, ref, ...rest] = command === "playbook" ? extra : command === "pull" ? [undefined, ...extra] : [undefined, undefined, ...extra];
     if (rest.length) throw new UsageError(`Unexpected ${rest.join(" ")}.`);
     if (command === "login") await login(flags, print);
     else if (command === "sync") await sync(flags, print, warn);
     else if (command === "plan") await plan(flags, print);
     else if (command === "check") await check(flags, print);
     else if (command === "pull") await pull(flags, ref, print);
+    else if (command === "playbook") await playbook(flags, action, ref, print, warn);
     else if (command === "skill") await skill(print);
     else if (command === "backup") await backup(flags, print, warn);
     else if (command === "restore") await restore(flags, print, warn);

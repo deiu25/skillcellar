@@ -2,7 +2,7 @@
  * A field of the site's answer as one line of the terminal: whatever the site, or a marketplace
  * through it, put there, it cannot forge a line of this output. Line breaks become spaces.
  */
-const field = (value, max = 160) =>
+export const field = (value, max = 160) =>
   String(value ?? "")
     .replace(/\s+/g, " ")
     .trim()
