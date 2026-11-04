@@ -15,6 +15,9 @@ export const toSlug = (name) =>
 /** A project's slug as the site makes it: its name's, and for a folder with no git remote that followed by the device's. */
 export const projectSlug = (project, deviceSlug) => (project.remote ? toSlug(project.name) : `${toSlug(project.name)}-${deviceSlug}`);
 
+/** What makes checkouts one project on the site: their GitHub repository, else their name. */
+export const projectIdentity = (project) => project.repo ?? project.name.toLowerCase();
+
 /**
  * The folder on this computer of a task's project, from the projects the sync finds: one with a
  * GitHub repository by that repository, any other by its slug, which for a folder with no git remote

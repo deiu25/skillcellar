@@ -122,7 +122,12 @@ async function checkProjectFolder(root, sub) {
  * command installs, a plugin, a skill from a repository or an MCP server, is answered as that
  * command for Claude Code or the user to run. Nothing is run here.
  */
-async function restoreItem(item, { mirror, tree, budget, place, scope, root, claudeDir, force, dryRun }) {
+async function restoreItem(item, { mirror, tree, budget, place, scope, root, claudeDir, force, dryRun, allowed }) {
+  // A file that looks like it holds a secret is copied only as the source's user allowed it, byte for byte.
+  const secretIn = (path, content) => {
+    const found = findSecret(content.toString("utf8"));
+    return found && allowed.get(path) !== sha256(content) ? found : null;
+  };
   const { kind, name } = item;
   if (item.tracked) return { outcome: "repository" };
   if (kind === "plugin" || (kind === "skill" && item.install)) {
@@ -153,7 +158,7 @@ async function restoreItem(item, { mirror, tree, budget, place, scope, root, cla
       if (!path.startsWith(prefix)) continue;
       if (!regular(entry)) return { outcome: "link", path };
       const content = await blobOf(mirror, entry, budget);
-      const found = findSecret(content.toString("utf8"));
+      const found = secretIn(path, content);
       if (found) return { outcome: "secret", path, line: found.line, kind: found.kind };
       files.push({ segments: path.slice(prefix.length).split("/"), content, executable: entry.mode === "100755" });
     }
@@ -192,7 +197,7 @@ async function restoreItem(item, { mirror, tree, budget, place, scope, root, cla
   const content = await blobOf(mirror, entry, budget);
   // The site holds the file's hash as the source reported it: a file that differs is not the source's.
   if (item.hash && sha256(content) !== item.hash) return { outcome: "differs" };
-  const found = findSecret(content.toString("utf8"));
+  const found = secretIn(path, content);
   if (found) return { outcome: "secret", path, line: found.line, kind: found.kind };
   if (dryRun) return { outcome: (await lstat(target).catch(() => null)) && !force ? "exists" : "copied", target };
   return { outcome: await placeFile(content, target, force), target };
@@ -295,6 +300,8 @@ export async function runRestore({ plan, claudeDir, config, flags, version, prin
       warn(`${repo.name} at ${commit.slice(0, 7)} holds no backup of ${source.device.name}. Run skillcellar backup there, then restore here again.`);
       continue;
     }
+    const listed = Array.isArray(found.manifest?.allowed) ? found.manifest.allowed : [];
+    const allowed = new Map(listed.filter((entry) => typeof entry?.path === "string" && typeof entry.sha256 === "string").map((entry) => [`${found.folder}/${entry.path}`, entry.sha256]));
     print(`${dryRun ? "Would restore" : "Restoring"} from ${source.device.name}'s backup, ${repo.name} at ${commit.slice(0, 7)}:`);
     for (const task of tasks) {
       const where = task.project ? `in ${task.project.name}` : "globally";
@@ -320,7 +327,7 @@ export async function runRestore({ plan, claudeDir, config, flags, version, prin
           continue;
         }
         done.add(key);
-        const result = await restoreItem(item, { mirror, tree, budget, place, scope: task.scope, root: task.folder, claudeDir, force, dryRun });
+        const result = await restoreItem(item, { mirror, tree, budget, place, scope: task.scope, root: task.folder, claudeDir, force, dryRun, allowed });
         if (result.outcome === "command") {
           commands.push({ task: where, label, ...result });
           continue;

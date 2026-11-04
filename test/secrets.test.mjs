@@ -41,6 +41,32 @@ describe("findSecret", () => {
     expect(findSecret("token = 1234")).toBeNull();
   });
 
+  it("leaves an elided value, a call and a value that calls itself an example alone, as documentation writes them", () => {
+    expect(findSecret('const API_KEY = "sk-proj-abc123...";')).toBeNull();
+    expect(findSecret('export MATOMO_API_TOKEN="abc123...32hex"')).toBeNull();
+    expect(findSecret("api_key: k1x9q7w3e5…")).toBeNull();
+    expect(findSecret("WWW-Authenticate: Bearer resource_metadata=..., realm=api")).toBeNull();
+    expect(findSecret('token = base64.b64encode(f"{username}:{password}".encode()).decode()')).toBeNull();
+    expect(findSecret("secret = hashlib.sha256(data).hexdigest()")).toBeNull();
+    expect(findSecret('"refresh_token": "last30days-audit-dummy", "expires_at": "2099-01-01T00:00:00Z",')).toBeNull();
+    expect(findSecret('password: "Sample-Passw0rd"\nclient_secret: "fake1234567890"')).toBeNull();
+    expect(findSecret("Authorization: Bearer EXAMPLE_TOKEN_1234567890")).toBeNull();
+    expect(findSecret("Authorization: Bearer Dummy0123456789abcdefghijk")).toBeNull();
+  });
+
+  it("still finds a value next to an ellipsis, a bracket or a full stop, and a key of a known shape however it is written", () => {
+    const assignment = { line: 1, kind: "a key or password in an assignment" };
+    expect(findSecret(`token=${"q7".repeat(10)}.`)).toEqual(assignment);
+    expect(findSecret(`api_key: ${"z9".repeat(10)} (rotated monthly)`)).toEqual(assignment);
+    expect(findSecret(`password: ${"p5".repeat(8)} ... and the rest of the note`)).toEqual(assignment);
+    expect(findSecret(`Authorization: Bearer ${"t".repeat(32)}.`)).toEqual({ line: 1, kind: "a bearer or basic credential" });
+    expect(findSecret(`OPENAI_API_KEY=sk-proj-${"a".repeat(40)}...`)).toEqual({ line: 1, kind: "an OpenAI or Anthropic key" });
+    // A generated password that holds a bracket, quoted or not, is no call; a word inside a longer one is no example.
+    expect(findSecret("DB_PASSWORD=Ab12cdEf3456(x!9")).toEqual(assignment);
+    expect(findSecret('password: "Tr0ub4dor3xyz(&3"')).toEqual(assignment);
+    expect(findSecret("password=Fakeit2024Today")).toEqual(assignment);
+  });
+
   it("reads a long line in one pass", () => {
     const start = performance.now();
     expect(findSecret(`${"password = ".repeat(50_000)}\n${"xyz ".repeat(100_000)}\n${"-".repeat(300_000)}\n${"a://b:".repeat(50_000)}`)).toBeNull();

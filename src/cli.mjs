@@ -7,7 +7,7 @@ import { parseBackupRepo, runBackup } from "./backup.mjs";
 import { describeCheck } from "./check.mjs";
 import { configPath, readConfig, writeConfig } from "./config.mjs";
 import { findProjects } from "./places.mjs";
-import { describePlan, localPlan } from "./plan.mjs";
+import { describePlan, localPlan, projectIdentity } from "./plan.mjs";
 import { applyPlaybook, cautionLine, describeStatus, readPlaybook } from "./playbook.mjs";
 import { findProject, trackedFiles } from "./project.mjs";
 import { ask, askSecret, firstLine, interactive } from "./prompt.mjs";
@@ -68,8 +68,8 @@ Usage:
       address credential and key-like argument replaced by a \${NAME} placeholder) and skills'
       source files to a private GitHub repository you own, with your own git. It stops on anything
       that looks like a secret and refuses a public repository. --repo is remembered; --ssh clones
-      and pushes over SSH; --allow <file> pushes a file you have read despite a finding in it;
-      --dry-run lists what would go.
+      and pushes over SSH; --allow <file> pushes a file you have read despite a finding in it,
+      and once pushed is remembered while the file stays the same; --dry-run lists what would go.
   skillcellar restore [--from <device>] [--repo <owner>/<repo>] [--ssh] [--force] [--dry-run]
       Carry out the copy tasks waiting for this computer: fetch the other computer's backup, write
       its skills, memory files and agents into place, and list the commands left to run. A backup
@@ -202,9 +202,6 @@ function summary(payload, result, deviceName, whole) {
  */
 const claudeJsonPath = (home) => (process.env.CLAUDE_CONFIG_DIR?.trim() ? join(process.env.CLAUDE_CONFIG_DIR.trim(), ".claude.json") : join(home, ".claude.json"));
 
-/** What makes checkouts one project on the site: their GitHub repository, else their name. */
-const identity = (project) => project.repo ?? project.name.toLowerCase();
-
 /** The tasks a sync closed, in one line. */
 function closedLine(closed) {
   const verb = (task) => (task.action === "remove" ? "removed" : task.action === "copy" ? "copied" : "installed");
@@ -232,7 +229,7 @@ async function sync(flags, print, warn) {
     if (!here) throw new UsageError("Run sync --project inside the project's folder, not in your home folder.");
     if (!/[A-Za-z0-9]/.test(flags.project)) throw new UsageError("--project needs a letter a–z or a digit 0–9.");
     // Every checkout of the same repository is one project on the site, so all of them go together.
-    const same = projects.filter((known) => known.root === here.root || (here.remote && known.remote && identity(known) === identity(here)));
+    const same = projects.filter((known) => known.root === here.root || (here.remote && known.remote && projectIdentity(known) === projectIdentity(here)));
     projects = (same.length ? same : [{ ...here, folders: new Set([cwd]) }]).map((known) => ({ ...known, name: flags.project }));
   }
 
@@ -252,7 +249,7 @@ async function sync(flags, print, warn) {
     } catch (error) {
       // One project's broken file stops only that project in a sync of the whole computer.
       if (!whole) throw error;
-      unread.add(identity(project));
+      unread.add(projectIdentity(project));
       warn(`Not reported: ${project.name}, because ${error.message} The site keeps what it had there until a sync can read it.`);
       continue;
     }
@@ -266,7 +263,7 @@ async function sync(flags, print, warn) {
   // one as it was and closes no task there; an empty place is then sent, to empty it. Another
   // checkout of the unread project is left out too, or it would replace the project on its own.
   const complete = whole && !unread.size;
-  if (!complete) places = [...places, ...empty].filter((place) => !unread.has(identity(place.project)));
+  if (!complete) places = [...places, ...empty].filter((place) => !unread.has(projectIdentity(place.project)));
   if (places.length > PROJECTS_PER_SYNC) {
     throw new Error(`This computer has ${places.length} projects to send, and one sync takes ${PROJECTS_PER_SYNC}. Sync each one you need from its folder with --project <name>.`);
   }
@@ -415,9 +412,15 @@ async function backup(flags, print, warn) {
   const claudeJson = (await readJson(claudeJsonPath(home))) ?? {};
   const projects = await knownProjects(home, claudeDir);
   const allowed = (Array.isArray(flags.allow) ? flags.allow : []).map((path) => path.trim()).filter(Boolean);
-  // The repository is remembered as soon as a push has gone through, whatever the site answers after.
-  const remember = () => (config ? writeConfig({ ...config, device: { id: device.id, slug: device.slug, name: device.name }, backup: { repo: repo.name, ssh: repo.ssh } }) : Promise.resolve());
-  const commit = await runBackup({ repo, device, claudeDir, claudeJson, projects, trackedOf: trackedFiles, version: VERSION, dryRun, allowed, print, onPushed: remember });
+  // The repository is remembered as soon as a push has gone through, whatever the site answers after,
+  // with the files the user allowed despite a finding, each by the hash of what was allowed.
+  const remember = (commit, passed = []) => {
+    if (!config) return Promise.resolve();
+    const kept = passed.length ? { allowed: passed.map(({ file, sha256 }) => ({ file, sha256 })) } : {};
+    return writeConfig({ ...config, device: { id: device.id, slug: device.slug, name: device.name }, backup: { repo: repo.name, ssh: repo.ssh, ...kept } });
+  };
+  const remembered = Array.isArray(config?.backup?.allowed) ? config.backup.allowed : [];
+  const commit = await runBackup({ repo, device, claudeDir, claudeJson, projects, trackedOf: trackedFiles, version: VERSION, dryRun, allowed, remembered, print, onPushed: remember });
   if (dryRun || !commit) return;
   const recorded = await call(site, config.key, "POST", "/api/v1/backup", { device: device.id, repo: repo.name, commit }, VERSION);
   const slug = recorded.device?.slug ?? device.slug;

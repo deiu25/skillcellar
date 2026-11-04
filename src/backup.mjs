@@ -1,10 +1,11 @@
 import { execFile } from "node:child_process";
+import { createHash } from "node:crypto";
 import { lstat, mkdir, readdir, readFile, rm, stat, writeFile } from "node:fs/promises";
 import { dirname, extname, join, relative } from "node:path";
 import { configPath } from "./config.mjs";
 import { markdownFiles } from "./files.mjs";
 import { sessionFolderName } from "./places.mjs";
-import { projectSlug } from "./plan.mjs";
+import { projectIdentity, projectSlug } from "./plan.mjs";
 import { skillFolders } from "./scan.mjs";
 import { findSecret } from "./secrets.mjs";
 
@@ -287,6 +288,7 @@ const sanitizeServers = (servers) => Object.fromEntries(Object.entries(servers ?
 // ── What a device backs up ──────────────────────────────────────────────────────────────────
 
 const text = (path, source, content) => ({ path, source, content: Buffer.from(content), executable: false });
+const manifestFile = (base, manifest) => text(`${base}/manifest.json`, "manifest", `${JSON.stringify(manifest, null, 2)}\n`);
 
 /** The `.md` files of a folder, for the backup, as `<into>/<path>`; a folder's absence is nothing to back up, one that cannot be read is named. */
 async function markdownInto(dir, into, own, skipped) {
@@ -362,52 +364,80 @@ export async function collectBackup({ device, claudeDir, claudeJson, projects, t
   if (Object.keys(globalServers).length) files.push(text(`${base}/global/mcp.json`, "~/.claude.json (mcpServers)", `${JSON.stringify({ mcpServers: globalServers }, null, 2)}\n`));
 
   const places = [{ folder: "global", files: files.length }];
-  const projectFolders = new Set();
+  // Every checkout of one project, such as two clones of a repository, goes in the project's one
+  // folder, as the site merges them into one project. Another project whose name makes the same
+  // folder name is left out.
+  const groups = new Map();
   for (const project of projects) {
     const slug = projectSlug(project, device.slug);
     if (!slug) continue;
-    if (projectFolders.has(slug)) {
-      skipped.push({ path: project.root, reason: `a folder of the same name, ${slug}, is backed up already` });
-      continue;
-    }
-    projectFolders.add(slug);
+    const group = groups.get(slug);
+    if (!group) groups.set(slug, [project]);
+    else if (projectIdentity(group[0]) === projectIdentity(project)) group.push(project);
+    else skipped.push({ path: project.root, reason: `a folder of the same name, ${slug}, is backed up already` });
+  }
+  for (const [slug, group] of groups) {
+    // In the order the sync sends them, which the site merges them in: by name, then as found.
+    const checkouts = [...group].sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0));
     const into = `${base}/projects/${slug}`;
-    const own = { root: project.root, tracked: await trackedOf(project.root) };
     const before = files.length;
-    files.push(...(await skillsInto(join(project.root, ".claude", "skills"), `${into}/skills`, own, skipped, budget)));
-    files.push(...(await oneFile(join(project.root, "CLAUDE.md"), `${into}/CLAUDE.md`, own, skipped)));
-    files.push(...(await oneFile(join(project.root, "AGENTS.md"), `${into}/AGENTS.md`, own, skipped)));
-    files.push(...(await markdownInto(join(project.root, ".claude", "rules"), `${into}/rules`, own, skipped)));
-    files.push(...(await markdownInto(join(project.root, ".claude", "agents"), `${into}/agents`, own, skipped)));
-    const seen = new Set();
-    for (const folder of new Set([project.root, ...(project.folders ?? [])])) {
-      for (const file of await markdownInto(join(claudeDir, "projects", sessionFolderName(folder), "memory"), `${into}/memory`, null, skipped)) {
-        if (seen.has(file.path)) continue;
-        seen.add(file.path);
-        files.push(file);
+    // The first checkout's item of a name wins, as on the site: a file by its path, a skill by its whole folder.
+    const item = (path) => (path.startsWith(`${into}/skills/`) ? path.split("/", into.split("/").length + 2).join("/") : path);
+    const taken = new Set();
+    const shared = new Map();
+    const local = new Map();
+    const sharedSources = [];
+    for (const project of checkouts) {
+      const own = { root: project.root, tracked: await trackedOf(project.root) };
+      const found = [
+        ...(await skillsInto(join(project.root, ".claude", "skills"), `${into}/skills`, own, skipped, budget)),
+        ...(await oneFile(join(project.root, "CLAUDE.md"), `${into}/CLAUDE.md`, own, skipped)),
+        ...(await oneFile(join(project.root, "AGENTS.md"), `${into}/AGENTS.md`, own, skipped)),
+        ...(await markdownInto(join(project.root, ".claude", "rules"), `${into}/rules`, own, skipped)),
+        ...(await markdownInto(join(project.root, ".claude", "agents"), `${into}/agents`, own, skipped)),
+      ];
+      const seen = new Set();
+      for (const folder of new Set([project.root, ...(project.folders ?? [])])) {
+        for (const file of await markdownInto(join(claudeDir, "projects", sessionFolderName(folder), "memory"), `${into}/memory`, null, skipped)) {
+          if (seen.has(file.path)) continue;
+          seen.add(file.path);
+          found.push(file);
+        }
       }
+      const lost = new Map();
+      for (const file of found) {
+        const key = item(file.path);
+        if (!taken.has(key)) files.push(file);
+        else if (!lost.has(key)) lost.set(key, key.startsWith(`${into}/skills/`) ? join(project.root, ".claude", "skills", key.slice(`${into}/skills/`.length)) : file.source);
+      }
+      for (const path of lost.values()) skipped.push({ path, reason: `another checkout of ${project.name} has one of the same name, backed up instead, as the site keeps one` });
+      for (const file of found) taken.add(item(file.path));
+      if (!own.tracked.has(".mcp.json")) {
+        const mcpJson = await readFile(join(project.root, ".mcp.json"), "utf8").catch(() => null);
+        let servers = null;
+        try {
+          servers = mcpJson === null ? null : JSON.parse(mcpJson)?.mcpServers;
+        } catch {
+          skipped.push({ path: join(project.root, ".mcp.json"), reason: "not valid JSON" });
+        }
+        if (servers && typeof servers === "object" && Object.keys(servers).length) {
+          sharedSources.push(join(project.root, ".mcp.json"));
+          for (const [name, server] of Object.entries(sanitizeServers(servers))) if (!shared.has(name)) shared.set(name, server);
+        }
+      }
+      const ownLocal = {};
+      for (const folder of [project.root, ...(project.folders ?? [])]) Object.assign(ownLocal, sanitizeServers(claudeJson?.projects?.[folder]?.mcpServers));
+      for (const [name, server] of Object.entries(ownLocal)) if (!local.has(name)) local.set(name, server);
     }
-    if (!own.tracked.has(".mcp.json")) {
-      const mcpJson = await readFile(join(project.root, ".mcp.json"), "utf8").catch(() => null);
-      let servers = null;
-      try {
-        servers = mcpJson === null ? null : JSON.parse(mcpJson)?.mcpServers;
-      } catch {
-        skipped.push({ path: join(project.root, ".mcp.json"), reason: "not valid JSON" });
-      }
-      if (servers && typeof servers === "object" && Object.keys(servers).length) {
-        files.push(text(`${into}/mcp.json`, join(project.root, ".mcp.json"), `${JSON.stringify({ mcpServers: sanitizeServers(servers) }, null, 2)}\n`));
-      }
-    }
-    const local = {};
-    for (const folder of [project.root, ...(project.folders ?? [])]) Object.assign(local, sanitizeServers(claudeJson?.projects?.[folder]?.mcpServers));
-    if (Object.keys(local).length) files.push(text(`${into}/mcp.local.json`, `~/.claude.json (projects, mcpServers)`, `${JSON.stringify({ mcpServers: local }, null, 2)}\n`));
+    if (shared.size) files.push({ ...text(`${into}/mcp.json`, sharedSources.join(", "), `${JSON.stringify({ mcpServers: Object.fromEntries(shared) }, null, 2)}\n`), sources: sharedSources });
+    if (local.size) files.push(text(`${into}/mcp.local.json`, `~/.claude.json (projects, mcpServers)`, `${JSON.stringify({ mcpServers: Object.fromEntries(local) }, null, 2)}\n`));
+    const [project] = checkouts;
     places.push({ folder: `projects/${slug}`, name: project.name, repo: project.repo ?? null, remote: Boolean(project.remote), files: files.length - before });
   }
 
   // No time in the manifest: the commit carries it, and an unchanged computer then commits nothing.
   const manifest = { skillcellar: version, device: { id: device.id, slug: device.slug, name: device.name }, places };
-  files.push(text(`${base}/manifest.json`, "manifest", `${JSON.stringify(manifest, null, 2)}\n`));
+  files.push(manifestFile(base, manifest));
   return { files, skipped, manifest };
 }
 
@@ -415,18 +445,27 @@ export async function collectBackup({ device, claudeDir, claudeJson, projects, t
 const FINDINGS_MAX = 20;
 
 /**
- * The files of a backup that hold what looks like a secret, each with the line, up to FINDINGS_MAX;
- * a file the user allowed by its path, or the end of it, is not read.
+ * The files of a backup that hold what looks like a secret, each with the line, up to FINDINGS_MAX,
+ * and those that pass despite one, each with the hash of what passed: a file the user allows by its
+ * path, whole or from a folder's start, and one an earlier backup let through holding these bytes.
  */
-export function findSecretsIn(files, allowed = []) {
+export function findSecretsIn(files, allowed = [], remembered = []) {
   const findings = [];
+  const passed = [];
   for (const file of files) {
-    if (allowed.some((path) => file.source === path || file.source.endsWith(`/${path}`))) continue;
     const found = findSecret(file.content.toString("utf8"));
-    if (found) findings.push({ ...found, file: file.source });
+    if (!found) continue;
+    const sha256 = createHash("sha256").update(file.content).digest("hex");
+    // A merged file, such as the mcp.json of several checkouts, is allowed by any file it came from.
+    const names = file.sources ?? [file.source];
+    if (allowed.some((path) => names.some((name) => name === path || name.endsWith(`/${path}`))) || remembered.some((entry) => entry?.file === file.source && entry.sha256 === sha256)) {
+      passed.push({ file: file.source, path: file.path, sha256, line: found.line, kind: found.kind });
+      continue;
+    }
+    findings.push({ ...found, file: file.source });
     if (findings.length >= FINDINGS_MAX) break;
   }
-  return findings;
+  return { findings, passed };
 }
 
 /** Writes the backup's files into the clone, replacing the device's folder and any older folder of the same device under another slug. */
@@ -514,14 +553,27 @@ export function describeSkipped(skipped) {
 
 const plural = (n, word) => `${n} ${word}${n === 1 ? "" : "s"}`;
 
+/** The files let through despite a finding, as lines a person reads, so an allowance is never silent. */
+function describePassed(passed) {
+  if (!passed.length) return [];
+  return ["Let through as you allowed them:", ...passed.map(({ file, line, kind }) => `  ${file}:${line} looks like ${kind}`)];
+}
+
 /**
  * Backs up the device: collects its files, stops on anything that looks like a secret, refuses a
  * public repository, then commits and pushes with the user's own git. Answers what to print and the
  * commit to report, or null when nothing changed.
  */
-export async function runBackup({ repo, device, claudeDir, claudeJson, projects, trackedOf, version, dryRun, allowed = [], print, onPushed = async () => {} }) {
-  const { files, skipped, manifest } = await collectBackup({ device, claudeDir, claudeJson, projects, trackedOf, version });
-  const findings = findSecretsIn(files, allowed);
+export async function runBackup({ repo, device, claudeDir, claudeJson, projects, trackedOf, version, dryRun, allowed = [], remembered = [], print, onPushed = async () => {} }) {
+  const collected = await collectBackup({ device, claudeDir, claudeJson, projects, trackedOf, version });
+  const { skipped } = collected;
+  const { findings, passed } = findSecretsIn(collected.files, allowed, remembered);
+  // What passed despite a finding is named in the manifest with the hash of what passed, so a
+  // restore copies that and reads any other copy of the file again.
+  const base = `devices/${device.slug}`;
+  const allowedFiles = passed.map(({ path, sha256 }) => ({ path: path.slice(base.length + 1), sha256 })).sort((a, b) => (a.path < b.path ? -1 : a.path > b.path ? 1 : 0));
+  const manifest = allowedFiles.length ? { ...collected.manifest, allowed: allowedFiles } : collected.manifest;
+  const files = allowedFiles.length ? collected.files.map((file) => (file.path === `${base}/manifest.json` ? manifestFile(base, manifest) : file)) : collected.files;
   if (findings.length) {
     const lines = findings.map((found) => `  ${found.file}:${found.line} looks like ${found.kind}`);
     throw new Error(
@@ -532,7 +584,7 @@ export async function runBackup({ repo, device, claudeDir, claudeJson, projects,
   const summary = `${plural(files.length, "file")} (${size(bytes)}): ${manifest.places.map((place) => `${place.folder} ${place.files}`).join(", ")}`;
   if (dryRun) {
     print(`Would back up ${device.name} to ${repo.name}, ${summary}.`);
-    for (const line of describeSkipped(skipped)) print(line);
+    for (const line of [...describeSkipped(skipped), ...describePassed(passed)]) print(line);
     return null;
   }
   await refusePublic(repo, version);
@@ -548,10 +600,10 @@ export async function runBackup({ repo, device, claudeDir, claudeJson, projects,
   if (await currentBranch(clone)) {
     await git(["push", "--quiet", "-u", "origin", "HEAD"], { cwd: clone, timeout: 600_000 });
     commit = (await git(["rev-parse", "HEAD"], { cwd: clone })).trim();
-    await onPushed(commit);
+    await onPushed(commit, passed);
   }
   if (changed) print(`Backed up ${device.name} to ${repo.name} at ${commit.slice(0, 7)}, ${summary}.`);
   else print(`Nothing changed since the last backup of ${device.name} in ${repo.name}${commit ? ` (${commit.slice(0, 7)})` : ""}.`);
-  for (const line of describeSkipped(skipped)) print(line);
+  for (const line of [...describeSkipped(skipped), ...describePassed(passed)]) print(line);
   return commit;
 }

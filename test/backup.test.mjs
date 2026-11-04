@@ -1,10 +1,11 @@
 import { execFile } from "node:child_process";
 import { createHash } from "node:crypto";
-import { chmod, mkdir, readFile, rm, stat, symlink, writeFile } from "node:fs/promises";
+import { chmod, mkdir, mkdtemp, readFile, realpath, rm, stat, symlink, writeFile } from "node:fs/promises";
 import { createServer } from "node:http";
+import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
-import { parseBackupRepo, placeholder, sanitizeServer, sanitizeUrl } from "../src/backup.mjs";
+import { collectBackup, findSecretsIn, parseBackupRepo, placeholder, sanitizeServer, sanitizeUrl } from "../src/backup.mjs";
 import { makeComputer, PLANTED, run, sessionName } from "./fixture.mjs";
 
 const KEY = `skc_${"a".repeat(64)}`;
@@ -303,6 +304,150 @@ describe("skillcellar backup", () => {
     expect(await treeOf("private")).not.toContain("devices/laptop/left-behind.txt");
     expect(JSON.parse(requests.at(-1).body).commit).toBe(remote);
   });
+
+  it("remembers a file allowed once while it holds what was allowed, lists it in the manifest, and reads it again once it changes", async () => {
+    const example = join(laptop.home, ".claude", "skills", "my-notes", "references", "headers.md");
+    const allowedText = '```js\nheaders: { "X-Custom-Token": "secret123" },\n```\n';
+    await file(example, allowedText);
+    let cleanup;
+    try {
+      const stopped = await run(["backup"], { cwd: laptop.home, env: env(laptop) });
+      expect(stopped.code).toBe(1);
+      expect(stopped.stderr).toContain(`  ${example}:2 looks like a key or password in an assignment`);
+
+      const allowed = await run(["backup", "--allow", "my-notes/references/headers.md"], { cwd: laptop.home, env: env(laptop) });
+      expect(allowed.stderr).toBe("");
+      expect(allowed.code).toBe(0);
+      const letThrough = `Let through as you allowed them:\n  ${example}:2 looks like a key or password in an assignment`;
+      expect(allowed.stdout).toContain(letThrough);
+      const sha256 = (text) => createHash("sha256").update(text).digest("hex");
+      const manifest = JSON.parse(await show("private", "devices/laptop/manifest.json"));
+      expect(manifest.allowed).toEqual([{ path: "global/skills/my-notes/references/headers.md", sha256: sha256(allowedText) }]);
+      const config = JSON.parse(await readFile(join(laptop.home, ".config", "skillcellar", "config.json"), "utf8"));
+      expect(config.backup).toEqual({ repo: "ada/private", ssh: false, allowed: [{ file: example, sha256: sha256(allowedText) }] });
+
+      // Remembered with its contents: the next run passes it without the flag.
+      const again = await run(["backup"], { cwd: laptop.home, env: env(laptop) });
+      expect(again.code).toBe(0);
+      expect(again.stdout).toContain("Nothing changed since the last backup of Laptop in ada/private");
+      expect(again.stdout).toContain(letThrough);
+
+      // Changed, it is read again, and stops the backup until it is allowed again.
+      await writeFile(example, `${allowedText}token: "x9y8z7w6v5"\n`);
+      const changed = await run(["backup"], { cwd: laptop.home, env: env(laptop) });
+      expect(changed.code).toBe(1);
+      expect(changed.stderr).toContain(`  ${example}:2 looks like a key or password in an assignment`);
+    } finally {
+      // Without the file, the backup is as it was for the tests after this one, whatever happened above.
+      await rm(example, { force: true });
+      cleanup = await run(["backup"], { cwd: laptop.home, env: env(laptop) });
+    }
+    // The allowance the backup no longer needs is dropped.
+    expect(cleanup.code).toBe(0);
+    expect(await treeOf("private")).not.toContain("devices/laptop/global/skills/my-notes/references/headers.md");
+    expect(JSON.parse(await show("private", "devices/laptop/manifest.json")).allowed).toBeUndefined();
+    expect(JSON.parse(await readFile(join(laptop.home, ".config", "skillcellar", "config.json"), "utf8")).backup).toEqual({ repo: "ada/private", ssh: false });
+  });
+});
+
+describe("a project with several checkouts", () => {
+  it("backs up every checkout in the project's one folder, the first checkout's file of a name winning, as the site keeps them", async () => {
+    const base = await realpath(await mkdtemp(join(tmpdir(), "skillcellar-")));
+    try {
+      const claudeDir = join(base, "home", ".claude");
+      const first = join(base, "work", "my-app");
+      const second = join(base, "old", "my-app");
+      // Another repository, whose name makes the same folder name.
+      const other = join(base, "else", "app");
+      const memory = (root, name, text) => file(join(claudeDir, "projects", sessionName(root), "memory", name), text);
+      await memory(first, "MEMORY.md", "first index\n");
+      await memory(first, "deploy.md", "first deploy\n");
+      await memory(second, "MEMORY.md", "second index\n");
+      await memory(second, "billing.md", "second billing\n");
+      await memory(other, "MEMORY.md", "another repository\n");
+      await file(join(first, ".claude", "skills", "notes", "SKILL.md"), "---\nname: notes\n---\nfirst\n");
+      await file(join(second, ".claude", "skills", "notes", "SKILL.md"), "---\nname: notes\n---\nsecond\n");
+      await file(join(second, ".claude", "skills", "notes", "extra.md"), "only in the second\n");
+      await file(join(second, ".claude", "skills", "ship", "SKILL.md"), "---\nname: ship\n---\n");
+      await file(join(second, "CLAUDE.md"), "second claude\n");
+      await file(join(first, ".mcp.json"), JSON.stringify({ mcpServers: { db: { command: "first-db" } } }));
+      await file(join(second, ".mcp.json"), JSON.stringify({ mcpServers: { db: { command: "second-db" }, cache: { command: "redis-mcp" } } }));
+      const checkout = (root, repo) => ({ root, name: repo, repo, remote: true, folders: new Set([root]) });
+
+      const { files, skipped, manifest } = await collectBackup({
+        device: { id: LAPTOP.id, slug: "laptop", name: "Laptop" },
+        claudeDir,
+        claudeJson: {},
+        projects: [checkout(first, "ada/my-app"), checkout(second, "ada/my-app"), checkout(other, "ada-my/app")],
+        trackedOf: async () => new Set(),
+        version: "test",
+      });
+      const into = "devices/laptop/projects/ada-my-app";
+      const backedUp = new Map(files.map((entry) => [entry.path, entry.content.toString("utf8")]));
+      expect(backedUp.size).toBe(files.length);
+      expect(backedUp.get(`${into}/memory/MEMORY.md`)).toBe("first index\n");
+      expect(backedUp.get(`${into}/memory/deploy.md`)).toBe("first deploy\n");
+      expect(backedUp.get(`${into}/memory/billing.md`)).toBe("second billing\n");
+      // A skill's folder comes whole from one checkout.
+      expect(backedUp.get(`${into}/skills/notes/SKILL.md`)).toContain("first");
+      expect(backedUp.has(`${into}/skills/notes/extra.md`)).toBe(false);
+      expect(backedUp.has(`${into}/skills/ship/SKILL.md`)).toBe(true);
+      expect(backedUp.get(`${into}/CLAUDE.md`)).toBe("second claude\n");
+      expect(JSON.parse(backedUp.get(`${into}/mcp.json`))).toEqual({ mcpServers: { db: { command: "first-db" }, cache: { command: "redis-mcp" } } });
+      // A finding in the merged file names every file it came from.
+      expect(files.find((entry) => entry.path === `${into}/mcp.json`).source).toBe(`${join(first, ".mcp.json")}, ${join(second, ".mcp.json")}`);
+      expect([...backedUp.values()].join("\n")).not.toContain("another repository");
+
+      // What the second checkout loses to the first is listed, as everything a backup leaves out is.
+      const lost = "another checkout of ada/my-app has one of the same name, backed up instead, as the site keeps one";
+      expect(skipped).toEqual([
+        { path: other, reason: "a folder of the same name, ada-my-app, is backed up already" },
+        { path: join(second, ".claude", "skills", "notes"), reason: lost },
+        { path: join(claudeDir, "projects", sessionName(second), "memory", "MEMORY.md"), reason: lost },
+      ]);
+      expect(manifest.places).toEqual([
+        { folder: "global", files: 0 },
+        { folder: "projects/ada-my-app", name: "ada/my-app", repo: "ada/my-app", remote: true, files: files.length - 1 },
+      ]);
+    } finally {
+      await rm(base, { recursive: true, force: true });
+    }
+  });
+
+  it("lets a merged file through by the path of any file it came from", () => {
+    const merged = { path: "devices/laptop/projects/ada-app/mcp.json", source: "/a/.mcp.json, /b/.mcp.json", sources: ["/a/.mcp.json", "/b/.mcp.json"], content: Buffer.from('{"args":["--token=abc123def456ghi7"]}\n') };
+    expect(findSecretsIn([merged]).findings).toHaveLength(1);
+    expect(findSecretsIn([merged], ["/a/.mcp.json"]).findings).toEqual([]);
+    expect(findSecretsIn([merged], ["/b/.mcp.json"]).findings).toEqual([]);
+    expect(findSecretsIn([merged], ["/c/.mcp.json"]).findings).toHaveLength(1);
+  });
+
+  it("takes the checkouts in the order the sync sends them, by name, so a remote spelled in capitals comes first", async () => {
+    const base = await realpath(await mkdtemp(join(tmpdir(), "skillcellar-")));
+    try {
+      const claudeDir = join(base, "home", ".claude");
+      const lower = join(base, "work", "app");
+      const upper = join(base, "old", "app");
+      await file(join(claudeDir, "projects", sessionName(lower), "memory", "MEMORY.md"), "lower\n");
+      await file(join(claudeDir, "projects", sessionName(upper), "memory", "MEMORY.md"), "upper\n");
+      const { files, manifest } = await collectBackup({
+        device: { id: LAPTOP.id, slug: "laptop", name: "Laptop" },
+        claudeDir,
+        claudeJson: {},
+        // One repository, found first by the clone whose remote is spelled in lowercase.
+        projects: [
+          { root: lower, name: "ada/app", repo: "ada/app", remote: true, folders: new Set([lower]) },
+          { root: upper, name: "Ada/App", repo: "ada/app", remote: true, folders: new Set([upper]) },
+        ],
+        trackedOf: async () => new Set(),
+        version: "test",
+      });
+      expect(files.find((entry) => entry.path === "devices/laptop/projects/ada-app/memory/MEMORY.md").content.toString("utf8")).toBe("upper\n");
+      expect(manifest.places[1]).toMatchObject({ folder: "projects/ada-app", name: "Ada/App" });
+    } finally {
+      await rm(base, { recursive: true, force: true });
+    }
+  });
 });
 
 describe("skillcellar restore", () => {
@@ -417,6 +562,50 @@ describe("skillcellar restore", () => {
   it("says so when no copy task waits, or the named device has none", async () => {
     expect((await run(["restore"], { cwd: laptop.home, env: env(laptop) })).stdout).toContain("No copy task waits for Laptop.");
     expect((await run(["restore", "--repo", "ada/private", "--from", "Phone"], { cwd: desk.home, env: env(desk) })).stdout).toContain("No copy task from Phone waits for Desk.");
+  });
+
+  it("copies a file the backup lists as allowed while it holds what was allowed, and reads any other copy again", async () => {
+    const skill = join(laptop.home, ".claude", "skills", "api-notes");
+    const allowedText = '"X-Custom-Token": "secret123"\n';
+    await file(join(skill, "SKILL.md"), "---\nname: api-notes\ndescription: Notes on an API.\n---\n");
+    await file(join(skill, "headers.md"), allowedText);
+    const copied = join(desk.home, ".claude", "skills", "api-notes");
+    const pinned = backupCommit;
+    extraTasks = [
+      {
+        id: "c5",
+        action: "copy",
+        scope: "global",
+        project: null,
+        item: null,
+        install: null,
+        link: null,
+        problem: null,
+        createdAt: "2026-10-30T09:04:00.000Z",
+        copy: { from: from(), items: [item({ kind: "skill", name: "api-notes" })] },
+      },
+    ];
+    try {
+      expect((await run(["backup", "--allow", "api-notes/headers.md"], { cwd: laptop.home, env: env(laptop) })).code).toBe(0);
+      const restored = await run(["restore", "--repo", "ada/private", "--from", "Laptop"], { cwd: desk.home, env: env(desk) });
+      expect(restored.stdout).toContain(`copied skill api-notes to ${copied}`);
+      expect(await readFile(join(copied, "headers.md"), "utf8")).toBe(allowedText);
+
+      // A copy in the backup that is not what was allowed is read again, and not restored.
+      const clone = join(laptop.home, ".config", "skillcellar", "backups", "ada", "private");
+      await writeFile(join(clone, "devices", "laptop", "global", "skills", "api-notes", "headers.md"), '"X-Custom-Token": "secret456"\n');
+      const commitIn = (...args) => git(["-C", clone, "-c", "user.name=Ada", "-c", "user.email=ada@example.com", ...args], clone);
+      await commitIn("commit", "--quiet", "-am", "changed after the backup");
+      await commitIn("push", "--quiet", "origin", "HEAD");
+      backupCommit = (await git(["-C", clone, "rev-parse", "HEAD"], clone)).trim();
+      const forced = await run(["restore", "--repo", "ada/private", "--from", "Laptop", "--force"], { cwd: desk.home, env: env(desk) });
+      expect(forced.stdout).toContain("skill api-notes: devices/laptop/global/skills/api-notes/headers.md:1 in the backup looks like a key or password in an assignment; not restored");
+      expect(await readFile(join(copied, "headers.md"), "utf8")).toBe(allowedText);
+    } finally {
+      extraTasks = [];
+      backupCommit = pinned;
+      await rm(skill, { recursive: true, force: true });
+    }
   });
 });
 
