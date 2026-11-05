@@ -444,6 +444,9 @@ export async function collectBackup({ device, claudeDir, claudeJson, projects, t
 // How many findings a stopped backup lists.
 const FINDINGS_MAX = 20;
 
+/** A path with `/` between its folders, as on Windows `--allow` may name a file either way. */
+const slashed = (path) => path.replaceAll("\\", "/");
+
 /**
  * The files of a backup that hold what looks like a secret, each with the line, up to FINDINGS_MAX,
  * and those that pass despite one, each with the hash of what passed: a file the user allows by its
@@ -457,8 +460,8 @@ export function findSecretsIn(files, allowed = [], remembered = []) {
     if (!found) continue;
     const sha256 = createHash("sha256").update(file.content).digest("hex");
     // A merged file, such as the mcp.json of several checkouts, is allowed by any file it came from.
-    const names = file.sources ?? [file.source];
-    if (allowed.some((path) => names.some((name) => name === path || name.endsWith(`/${path}`))) || remembered.some((entry) => entry?.file === file.source && entry.sha256 === sha256)) {
+    const names = (file.sources ?? [file.source]).map(slashed);
+    if (allowed.map(slashed).some((path) => names.some((name) => name === path || name.endsWith(`/${path}`))) || remembered.some((entry) => entry?.file === file.source && entry.sha256 === sha256)) {
       passed.push({ file: file.source, path: file.path, sha256, line: found.line, kind: found.kind });
       continue;
     }
