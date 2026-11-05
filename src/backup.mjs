@@ -504,6 +504,14 @@ export async function currentBranch(clone) {
   return head.trim() ? ref.trim() || null : null;
 }
 
+// What git says when it has no credentials for a GitHub repository over HTTPS.
+const HTTPS_AUTH_RE = /could not read Username|Authentication failed|terminal prompts disabled|Invalid username or password|repository '[^']*' not found/i;
+
+/** Git's failure to reach the backup repository, naming the way out when HTTPS had no credentials: SSH. */
+export function reachError(error, repo) {
+  return !repo.ssh && HTTPS_AUTH_RE.test(error.message) ? new Error(`${error.message}. If your GitHub access is an SSH key, run it again with --ssh.`) : error;
+}
+
 /**
  * The clone of the backup repository, made if missing, else brought to the remote's state: the
  * clone is the tool's own scratch area, so what a failed run left in its tree is dropped, a commit a
@@ -512,13 +520,16 @@ export async function currentBranch(clone) {
 export async function ensureClone(repo) {
   const clone = clonePath(repo.owner, repo.repo);
   const there = await stat(join(clone, ".git")).catch(() => null);
+  const reach = (error) => {
+    throw reachError(error, repo);
+  };
   if (!there?.isDirectory()) {
     await mkdir(dirname(clone), { recursive: true, mode: 0o700 });
-    await git(["clone", "--quiet", repo.url, clone], { timeout: 600_000 });
+    await git(["clone", "--quiet", repo.url, clone], { timeout: 600_000 }).catch(reach);
     return clone;
   }
   await git(["remote", "set-url", "origin", repo.url], { cwd: clone });
-  await git(["fetch", "--quiet", "origin"], { cwd: clone, timeout: 600_000 });
+  await git(["fetch", "--quiet", "origin"], { cwd: clone, timeout: 600_000 }).catch(reach);
   const branch = await currentBranch(clone);
   if (branch) {
     await git(["reset", "--hard", "--quiet"], { cwd: clone });
@@ -536,13 +547,16 @@ export async function ensureClone(repo) {
 export async function ensureMirror(repo) {
   const mirror = `${clonePath(repo.owner, repo.repo)}.git`;
   const there = await stat(join(mirror, "HEAD")).catch(() => null);
+  const reach = (error) => {
+    throw reachError(error, repo);
+  };
   if (!there?.isFile()) {
     await mkdir(dirname(mirror), { recursive: true, mode: 0o700 });
-    await git(["clone", "--quiet", "--bare", repo.url, mirror], { timeout: 600_000 });
+    await git(["clone", "--quiet", "--bare", repo.url, mirror], { timeout: 600_000 }).catch(reach);
     return mirror;
   }
   await git(["--git-dir", mirror, "remote", "set-url", "origin", repo.url]);
-  await git(["--git-dir", mirror, "fetch", "--quiet", "origin", "+refs/heads/*:refs/heads/*"], { timeout: 600_000 });
+  await git(["--git-dir", mirror, "fetch", "--quiet", "origin", "+refs/heads/*:refs/heads/*"], { timeout: 600_000 }).catch(reach);
   return mirror;
 }
 

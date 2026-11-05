@@ -36,11 +36,12 @@ async function sessionFolder(dir) {
 }
 
 /**
- * Every folder Claude Code knows on this computer: the projects `~/.claude.json` lists, and the
- * folder each of `~/.claude/projects/*` ran in. Folders that are gone are skipped.
+ * Every folder Claude Code knows on this computer: the projects `~/.claude.json` lists, the folder
+ * each of `~/.claude/projects/*` ran in, and those a restore wrote into, which Claude Code may never
+ * have been opened in. Folders that are gone are skipped.
  */
-async function knownFolders(claudeDir, claudeJson) {
-  const folders = new Set(Object.keys(claudeJson?.projects ?? {}));
+async function knownFolders(claudeDir, claudeJson, restored) {
+  const folders = new Set([...Object.keys(claudeJson?.projects ?? {}), ...restored.filter((folder) => typeof folder === "string" && isAbsolute(folder))]);
   const sessions = join(claudeDir, "projects");
   const names = await readdir(sessions).catch(() => []);
   const listed = new Set([...folders].map(sessionFolderName));
@@ -59,12 +60,13 @@ const real = (path) => realpath(path).catch(() => path);
 /**
  * The projects on this computer, one per checkout or folder, each with the folders Claude Code ran
  * in inside it: their local MCP servers and session memory belong to it. `cwd` is added when it is
- * in a project. The home folder, those above it and Claude Code's own folder are never one.
+ * in a project, and so is each folder in `restored`, the config's list of folders a restore wrote
+ * into. The home folder, those above it and Claude Code's own folder are never one.
  */
-export async function findProjects({ home, claudeDir, claudeJson, cwd }) {
+export async function findProjects({ home, claudeDir, claudeJson, cwd, restored = [] }) {
   const projects = new Map();
   const own = await real(claudeDir);
-  for (const folder of [...(await knownFolders(claudeDir, claudeJson)), cwd]) {
+  for (const folder of [...(await knownFolders(claudeDir, claudeJson, Array.isArray(restored) ? restored : [])), cwd]) {
     const project = await findProject(folder, home);
     const inside = project && relative(own, project.root);
     if (!project || inside === "" || (inside && !inside.startsWith("..") && !isAbsolute(inside))) continue;

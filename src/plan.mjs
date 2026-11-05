@@ -140,8 +140,8 @@ export function describePlan(plan) {
     if (task.project && !task.folder) {
       detail.push(
         task.action === "copy"
-          ? `This computer has no folder of ${task.project.name}: clone it, then run skillcellar restore from inside it; or dismiss it on the site.`
-          : `This computer has no folder of ${task.project.name}: skip it, or dismiss it on the site.`,
+          ? `No folder of ${task.project.name} that Claude Code knows on this computer. If you cloned it, run skillcellar restore inside the clone; or dismiss the task on the site.`
+          : `No folder of ${task.project.name} that Claude Code knows on this computer: skip it, or dismiss it on the site.`,
       );
     }
     else if (task.problem) detail.push(`Cannot be carried out: ${task.problem}`);
@@ -156,7 +156,7 @@ export function describePlan(plan) {
     else if (task.install) detail.push(`${task.install.method}: ${task.install.command}`);
     if (task.item?.page && !task.link) detail.push(`Page: ${task.item.page}`);
     lines.push(...detail.map((line) => `   ${line}`));
-    if (task.action === "copy" && task.copy && !(task.project && !task.folder)) lines.push(...copyLines(task.copy));
+    if (task.action === "copy" && task.copy) lines.push(...copyLines(task.copy));
   });
   lines.push("", "Ask Claude Code to carry them out with the skillcellar skill, or do them yourself, then run skillcellar sync.");
   return lines;

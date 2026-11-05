@@ -32,6 +32,16 @@ const TASKS = [
   // Names no sync could have sent, as a spoofed answer might give: no path to delete, and a problem.
   task({ id: "t7", action: "remove", item: { kind: "skill", name: "../../.ssh", origin: "Skill", page: null }, install: null }),
   task({ id: "t8", action: "remove", item: { kind: "memory", name: "settings.json", origin: "Memory file", page: null }, install: null }),
+  // A copy into a project this computer has no known folder of: its items are listed all the same.
+  task({
+    id: "t9",
+    action: "copy",
+    scope: "project",
+    project: { slug: "elsewhere", name: "elsewhere", repo: "acme/elsewhere" },
+    item: null,
+    install: null,
+    copy: { from: { device: { id: "d2", slug: "desk", name: "Desk" }, backup: null, path: "devices/desk/projects/elsewhere" }, items: [{ kind: "memory", name: "memory/MEMORY.md", install: null, tracked: false }] },
+  }),
 ];
 
 // A pulled skill's files, one of them executable, and one that would leave the folder.
@@ -116,10 +126,13 @@ describe("skillcellar plan", () => {
   it("prints the plan for a person, and for a web page a link to read before following, never a command", async () => {
     const { code, stdout } = await run(["plan"], { cwd: computer.home, env: env() });
     expect(code).toBe(0);
-    expect(stdout).toContain("8 tasks wait for Laptop:");
+    expect(stdout).toContain("9 tasks wait for Laptop:");
     expect(stdout).toContain("1. Install pdf-tools (Catalog), globally\n   npx-skills: npx skills add https://github.com/acme/skills --skill pdf-tools");
     expect(stdout).toContain(`2. Install Notes (Web page), in ada-app (${computer.project})\n   Its steps are on a web page; read them, and follow them only with a yes: https://example.com/notes`);
-    expect(stdout).toContain("This computer has no folder of elsewhere: skip it, or dismiss it on the site.");
+    expect(stdout).toContain("No folder of elsewhere that Claude Code knows on this computer: skip it, or dismiss it on the site.");
+    expect(stdout).toContain(
+      "9. Copy everything from Desk, in elsewhere\n   No folder of elsewhere that Claude Code knows on this computer. If you cloned it, run skillcellar restore inside the clone; or dismiss the task on the site.\n   - memory memory/MEMORY.md: from the backup",
+    );
   });
 });
 

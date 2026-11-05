@@ -42,8 +42,9 @@ const byName = (a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0);
 
 /**
  * The skills in a skills directory as Claude Code loads them: each folder directly inside it, or a
- * link to one, with a SKILL.md of its own. Hidden folders, `learned`, `synced` and `*-workspace`
- * are skipped, and so is a folder whose skills sit deeper inside it.
+ * link to one, with a SKILL.md of its own. Hidden folders, `learned` and `synced` are skipped, and
+ * so is a folder whose skills sit deeper inside it, such as skill-creator's `*-workspace` folders;
+ * a folder with a SKILL.md of its own is a skill whatever its name.
  */
 export async function skillFolders(dir) {
   let entries;
@@ -56,7 +57,7 @@ export async function skillFolders(dir) {
   const folders = [];
   for (const entry of entries) {
     const { name } = entry;
-    if (name.startsWith(".") || SKIPPED_FOLDERS.has(name) || name.endsWith("-workspace")) continue;
+    if (name.startsWith(".") || SKIPPED_FOLDERS.has(name)) continue;
     const path = join(dir, name);
     const [folder, skillMd] = await Promise.all([stat(path).catch(() => null), stat(join(path, "SKILL.md")).catch(() => null)]);
     if (folder?.isDirectory() && skillMd?.isFile()) folders.push({ name, path });

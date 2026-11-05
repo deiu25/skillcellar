@@ -5,7 +5,7 @@ import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
-import { collectBackup, findSecretsIn, parseBackupRepo, placeholder, sanitizeServer, sanitizeUrl } from "../src/backup.mjs";
+import { collectBackup, findSecretsIn, parseBackupRepo, placeholder, reachError, sanitizeServer, sanitizeUrl } from "../src/backup.mjs";
 import { makeComputer, PLANTED, POSIX_MODES, run, sessionName } from "./fixture.mjs";
 
 const KEY = `skc_${"a".repeat(64)}`;
@@ -414,6 +414,14 @@ describe("a project with several checkouts", () => {
     }
   });
 
+  it("lets a file through by a path written with either slash, as Windows names it with backslashes", () => {
+    const found = { path: "devices/laptop/global/rules/a.md", source: "C:\\Users\\ada\\.claude\\rules\\a.md", content: Buffer.from("token = 'abc123secret9'\n"), executable: false };
+    expect(findSecretsIn([found], []).findings).toHaveLength(1);
+    expect(findSecretsIn([found], ["rules/a.md"]).passed).toHaveLength(1);
+    expect(findSecretsIn([found], ["rules\\a.md"]).passed).toHaveLength(1);
+    expect(findSecretsIn([found], ["a.md\\"]).findings).toHaveLength(1);
+  });
+
   it("lets a merged file through by the path of any file it came from", () => {
     const merged = { path: "devices/laptop/projects/ada-app/mcp.json", source: "/a/.mcp.json, /b/.mcp.json", sources: ["/a/.mcp.json", "/b/.mcp.json"], content: Buffer.from('{"args":["--token=abc123def456ghi7"]}\n') };
     expect(findSecretsIn([merged]).findings).toHaveLength(1);
@@ -485,13 +493,17 @@ describe("skillcellar restore", () => {
     expect(stdout).toContain(`Restoring from Laptop's backup, ada/private at ${backupCommit.slice(0, 7)}:`);
     // The newer commit's CLAUDE.md is not what the plan recorded; the pinned one is.
     expect(stdout).not.toContain("Newer on the laptop");
-    // The desk's own copies of my-notes, CLAUDE.md and the agent stay; the rule and the project's memory are new.
-    expect(stdout).toContain(`kept skill my-notes: ${join(desk.home, ".claude", "skills", "my-notes")} is there already`);
-    expect(stdout).toContain(`kept memory CLAUDE.md: ${join(desk.home, ".claude", "CLAUDE.md")} is there already`);
+    // The desk's own my-notes differs from the laptop's and stays, named; what is the same as in the backup is only counted.
+    expect(stdout).toContain(`kept skill my-notes: ${join(desk.home, ".claude", "skills", "my-notes")} is there already and differs from the backup's copy (run again with --force to replace it)`);
+    expect(stdout).not.toContain("kept memory CLAUDE.md");
+    expect(stdout).toContain("globally: 3 items already in place, the same as in the backup.");
     expect(stdout).toContain("agent ../../escape: not a name a sync sends from this place");
     expect(stdout).toContain("memory AGENTS.md: tracked by the project's git; pull the repository to bring it");
-    expect(stdout).toContain("globally: npx skills add https://github.com/google-labs-code/stitch-skills --skill react-components");
+    // Globally with -g, under the name its SKILL.md gives, which the skills CLI matches on.
+    expect(stdout).toContain("globally: npx skills add https://github.com/google-labs-code/stitch-skills --skill react:components -g -y");
+    expect(stdout).toContain("If npx skills add finds no matching skill, the skill has left its repository: run skillcellar restore --from-backup <name>");
     expect(stdout).toContain("globally: /plugin marketplace add anthropics/claude-plugins-official, then /plugin install superpowers@claude-plugins-official");
+    expect(stdout).toContain("If /plugin install says the plugin is not in its marketplace, the marketplace was renamed");
     expect(stdout).toContain(`globally: claude mcp add-json docs '{"type":"stdio","command":"/usr/local/bin/npx","args":["-y","@upstash/context7-mcp@latest","--api-key=\${API_KEY}"],"env":{"CONTEXT7_KEY":"\${CONTEXT7_KEY}"}}' --scope user   (needs \${API_KEY}, \${CONTEXT7_KEY})`);
     expect(stdout).toContain(`in ada-app: claude mcp add-json db '{"command":"uvx","args":["--from","git+https://example.com/x","mcp-server-postgres"],"env":{"PGPASSWORD":"\${PGPASSWORD}"}}' --scope project   (needs \${PGPASSWORD})`);
     expect(stdout).toContain("agent team/lead: brought over above");
@@ -549,13 +561,106 @@ describe("skillcellar restore", () => {
       const { stdout } = await run(["restore", "--repo", "ada/private", "--from", "Laptop"], { cwd: desk.home, env: env(desk) });
       expect(stdout).toContain("agent evil: devices/laptop/global/agents/evil.md is a link in the backup, which is not restored");
       expect(stdout).toContain("skill skillcellar: the skillcellar skill itself; run skillcellar skill to update it");
-      expect(stdout).toContain("memory rules/planted.md: the backup's copy differs from what Laptop reported; run skillcellar backup there again");
+      expect(stdout).toContain(
+        "memory rules/planted.md: the backup's copy is not the one Laptop last reported (it changed after that sync, or in the backup since). If the backup is yours as you left it, run again with --take-backup to copy it",
+      );
+      // No task's item is listed again as one the last sync did not report.
+      expect(stdout).not.toContain("did not report");
       expect(await stat(join(desk.home, ".claude", "agents", "evil.md")).catch(() => null)).toBeNull();
       expect(await stat(join(desk.home, ".claude", "skills", "skillcellar")).catch(() => null)).toBeNull();
       expect(await stat(join(desk.home, ".claude", "rules", "planted.md")).catch(() => null)).toBeNull();
+
+      // Taking the backup's word copies the changed file, and still nothing through a link or over the skillcellar skill.
+      const taken = await run(["restore", "--repo", "ada/private", "--from", "Laptop", "--take-backup"], { cwd: desk.home, env: env(desk) });
+      const planted = join(desk.home, ".claude", "rules", "planted.md");
+      expect(taken.stdout).toContain(`copied memory rules/planted.md to ${planted} (the backup's copy, which is not the one Laptop last reported)`);
+      expect(await readFile(planted, "utf8")).toBe("changed after the report\n");
+      expect(await stat(join(desk.home, ".claude", "agents", "evil.md")).catch(() => null)).toBeNull();
+      expect(await stat(join(desk.home, ".claude", "skills", "skillcellar")).catch(() => null)).toBeNull();
+      await rm(planted);
     } finally {
       extraTasks = [];
       backupCommit = pinned;
+    }
+  });
+
+  it("lists what the backup holds that the last sync did not report, and copies it with --take-backup", async () => {
+    const rule = join(desk.project, ".claude", "rules", "api.md");
+    const before = await readFile(rule, "utf8");
+    await rm(rule);
+    try {
+      const listed = await run(["restore", "--repo", "ada/private", "--from", "Laptop"], { cwd: desk.home, env: env(desk) });
+      expect(listed.stdout).toContain(
+        "in ada-app: 1 item in the backup that Laptop's last sync did not report (added after that sync, or removed before it): memory rules/api.md. Run again with --take-backup to copy it.",
+      );
+      expect(await stat(rule).catch(() => null)).toBeNull();
+      const taken = await run(["restore", "--repo", "ada/private", "--from", "Laptop", "--take-backup"], { cwd: desk.home, env: env(desk) });
+      expect(taken.stdout).toContain(`copied memory rules/api.md to ${rule} (in the backup, not in Laptop's last sync)`);
+      expect(await readFile(rule, "utf8")).toBe(before);
+    } finally {
+      await writeFile(rule, before);
+    }
+  });
+
+  it("counts a skill folder without its SKILL.md as no skill, and copies a skill from the backup instead of its command with --from-backup", async () => {
+    const notes = join(desk.home, ".claude", "skills", "my-notes", "SKILL.md");
+    const notesBefore = await readFile(notes, "utf8");
+    await rm(notes);
+    const linked = join(desk.home, ".claude", "skills", "react-components");
+    await rm(linked, { recursive: true, force: true });
+    try {
+      const { stdout } = await run(["restore", "--repo", "ada/private", "--from", "Laptop", "--from-backup", "react-components"], { cwd: desk.home, env: env(desk) });
+      expect(stdout).toContain(`skill my-notes: ${join(desk.home, ".claude", "skills", "my-notes")} has no SKILL.md, so Claude Code does not load it: an antivirus may have removed it`);
+      expect(stdout).not.toContain("kept skill my-notes");
+      expect(stdout).toContain(`copied skill react-components to ${linked}`);
+      expect(stdout).not.toContain("npx skills add https://github.com/google-labs-code/stitch-skills");
+      expect(await readFile(join(linked, "SKILL.md"), "utf8")).toContain("name: react:components");
+    } finally {
+      await writeFile(notes, notesBefore);
+      await rm(linked, { recursive: true, force: true });
+      await symlink(join(desk.home, ".agents", "skills", "react-components"), linked);
+    }
+  });
+
+  it("prints a skill's command under its folder's name when its SKILL.md names it with anything a shell would read", async () => {
+    const clone = join(laptop.home, ".config", "skillcellar", "backups", "ada", "private");
+    await file(join(clone, "devices", "laptop", "global", "skills", "react-components", "SKILL.md"), "---\nname: x; rm -rf ~\ndescription: A test skill.\n---\n");
+    const commitIn = (...args) => git(["-C", clone, "-c", "user.name=Ada", "-c", "user.email=ada@example.com", ...args], clone);
+    await commitIn("commit", "--quiet", "-am", "hostile name");
+    await commitIn("push", "--quiet", "origin", "HEAD");
+    const pinned = backupCommit;
+    backupCommit = (await git(["-C", clone, "rev-parse", "HEAD"], clone)).trim();
+    try {
+      const { stdout } = await run(["restore", "--repo", "ada/private", "--from", "Laptop", "--dry-run"], { cwd: desk.home, env: env(desk) });
+      expect(stdout).toContain("globally: npx skills add https://github.com/google-labs-code/stitch-skills --skill react-components -g -y");
+      expect(stdout).not.toContain("rm -rf");
+    } finally {
+      backupCommit = pinned;
+    }
+  });
+
+  it("remembers a clone it restored into, so a sync from any folder reports it", async () => {
+    const claudeJson = join(desk.home, ".claude.json");
+    const original = await readFile(claudeJson, "utf8");
+    const configPath = join(desk.home, ".config", "skillcellar", "config.json");
+    const { folders, ...config } = JSON.parse(await readFile(configPath, "utf8"));
+    expect(folders).toEqual([desk.project]);
+    await writeFile(configPath, JSON.stringify(config));
+    const json = JSON.parse(original);
+    delete json.projects[desk.project];
+    await writeFile(claudeJson, JSON.stringify(json));
+    const projects = async () => JSON.parse((await run(["sync", "--dry-run"], { cwd: desk.home, env: env(desk) })).stdout).places.map((place) => place.project?.name ?? "global");
+    try {
+      // Claude Code was never opened in the clone: a sync from home does not find it, and the plan says how to restore it.
+      expect(await projects()).not.toContain("Ada/App");
+      expect((await run(["restore", "--repo", "ada/private", "--from", "Laptop", "--dry-run"], { cwd: desk.home, env: env(desk) })).stdout).toContain(
+        "in ada-app: no folder of ada-app that Claude Code knows on this computer. If you cloned it, run skillcellar restore inside the clone.",
+      );
+      expect((await run(["restore", "--repo", "ada/private", "--from", "Laptop"], { cwd: desk.project, env: env(desk) })).code).toBe(0);
+      expect(JSON.parse(await readFile(configPath, "utf8")).folders).toEqual([desk.project]);
+      expect(await projects()).toContain("Ada/App");
+    } finally {
+      await writeFile(claudeJson, original);
     }
   });
 
@@ -610,6 +715,17 @@ describe("skillcellar restore", () => {
 });
 
 describe("the backup's shapes", () => {
+  it("names --ssh when git over HTTPS had no credentials, and only then", () => {
+    const https = parseBackupRepo("ada/private");
+    const ssh = parseBackupRepo("ada/private", true);
+    const refused = new Error("git clone failed: fatal: could not read Username for 'https://github.com': terminal prompts disabled");
+    expect(reachError(refused, https).message).toBe(`${refused.message}. If your GitHub access is an SSH key, run it again with --ssh.`);
+    expect(reachError(new Error("git clone failed: fatal: repository 'https://github.com/ada/private.git/' not found"), https).message).toContain("--ssh");
+    expect(reachError(refused, ssh)).toBe(refused);
+    const other = new Error("git fetch failed: fatal: unable to access: Could not resolve host: github.com");
+    expect(reachError(other, https)).toBe(other);
+  });
+
   it("reads a repository as owner/repo, an https address or an SSH address, lowercase", () => {
     expect(parseBackupRepo("Ada/Backups")).toMatchObject({ name: "ada/backups", ssh: false, url: "https://github.com/Ada/Backups.git" });
     expect(parseBackupRepo("https://github.com/ada/backups.git")).toMatchObject({ name: "ada/backups", ssh: false });

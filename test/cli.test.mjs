@@ -196,6 +196,16 @@ describe("skillcellar sync --dry-run", () => {
     expect((await run(["sync", "--dry-run", "--project", "Work"], { cwd: computer.home, env: env() })).code).toBe(2);
   });
 
+  it("reports a skill whose folder ends in -workspace, and skips skill-creator's eval workspace, which has no SKILL.md of its own", async () => {
+    const other = await another(async ({ home }) => {
+      await mkdir(join(home, ".claude", "skills", "gsd-workspace"), { recursive: true });
+      await writeFile(join(home, ".claude", "skills", "gsd-workspace", "SKILL.md"), "---\nname: gsd-workspace\ndescription: Workspaces.\n---\n");
+    });
+    const { stdout } = await run(["sync", "--dry-run"], { cwd: other.home, env: { HOME: other.home } });
+    const skills = names(JSON.parse(stdout).places[0]).filter((name) => name.startsWith("skill:"));
+    expect(skills).toEqual(["skill:gsd-workspace", "skill:my-notes", "skill:react-components"]);
+  });
+
   it("counts the home folder, a folder that is gone and Claude Code's own folder as no project, also through a link to home", async () => {
     const other = await another(async ({ home }) => {
       const json = JSON.parse(await readFile(join(home, ".claude.json"), "utf8"));

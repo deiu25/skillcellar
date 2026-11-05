@@ -70,11 +70,17 @@ Usage:
       that looks like a secret and refuses a public repository. --repo is remembered; --ssh clones
       and pushes over SSH; --allow <file> pushes a file you have read despite a finding in it,
       and once pushed is remembered while the file stays the same; --dry-run lists what would go.
-  skillcellar restore [--from <device>] [--repo <owner>/<repo>] [--ssh] [--force] [--dry-run]
+  skillcellar restore [--from <device>] [--repo <owner>/<repo>] [--ssh] [--force] [--take-backup]
+                     [--from-backup <skill>] [--dry-run]
       Carry out the copy tasks waiting for this computer: fetch the other computer's backup, write
       its skills, memory files and agents into place, and list the commands left to run. A backup
       in a repository this computer does not back up to is taken only with --repo, or a yes at the
-      terminal. --force replaces a folder or file that is there already.
+      terminal. Each project folder it restores is remembered, so sync reports it from then on.
+      --force           replace a folder or file that is there already
+      --take-backup     copy a file whose backup copy is not the one the other computer last
+                        reported, and what the backup holds that its last sync did not report
+      --from-backup <skill>  copy this skill from the backup instead of printing its install
+                        command, for one that has left its repository
 
 login reads the key from SKILLCELLAR_API_KEY when it is set, else from the terminal or the first
 line piped in. The key and the device are kept in ${configPath()}, written with mode 0600.`;
@@ -159,10 +165,11 @@ async function login(flags, print) {
   if (!/^[A-Za-z0-9_]{1,200}$/.test(key)) throw new Error(`That is not an API key. Create one at ${site}/dashboard/keys.`);
   const library = await call(site, key, "GET", "/api/v1/library", undefined, VERSION);
   const device = flags.device !== undefined ? await namedDevice(site, key, flags.device) : await chooseDevice(site, key, library.devices ?? [], print);
-  // A backup repository remembered for this site stays remembered across sign-ins.
+  // A backup repository remembered for this site stays remembered across sign-ins, and the folders a restore wrote into always.
   const earlier = await readConfig().catch(() => null);
   const backup = earlier?.site === site && earlier.backup ? { backup: earlier.backup } : {};
-  await writeConfig({ site, key, device: { id: device.id, slug: device.slug, name: device.name }, ...backup });
+  const folders = Array.isArray(earlier?.folders) ? { folders: earlier.folders } : {};
+  await writeConfig({ site, key, device: { id: device.id, slug: device.slug, name: device.name }, ...backup, ...folders });
   const who = library.account?.email ? ` as ${library.account.email}` : "";
   print(`Signed in to ${new URL(site).host}${who}. This computer syncs as ${device.name}.`);
   await offerSkill(print);
@@ -223,7 +230,7 @@ async function sync(flags, print, warn) {
   const claudeJson = (await readJson(claudeJsonPath(home))) ?? {};
   const cwd = process.cwd();
   const whole = flags.project === undefined;
-  let projects = await findProjects({ home, claudeDir, claudeJson, cwd });
+  let projects = await findProjects({ home, claudeDir, claudeJson, cwd, restored: config?.folders });
   if (!whole) {
     const here = await findProject(cwd, home);
     if (!here) throw new UsageError("Run sync --project inside the project's folder, not in your home folder.");
@@ -300,7 +307,7 @@ async function plan(flags, print) {
   const answer = await call(site, config.key, "GET", `/api/v1/plan?device=${encodeURIComponent(config.device.id)}`, undefined, VERSION);
   const home = homedir();
   const claudeDir = claudeFolder(home);
-  const projects = (answer.tasks ?? []).some((task) => task.project) ? await knownProjects(home, claudeDir) : [];
+  const projects = (answer.tasks ?? []).some((task) => task.project) ? await knownProjects(home, claudeDir, config) : [];
   // The device's slug as the site has it now: a rename changes the slugs of its folders' projects.
   const local = await localPlan(answer, { claudeDir, projects, deviceSlug: answer.device?.slug ?? config.device.slug });
   if (flags.json) print(JSON.stringify(local, null, 2));
@@ -352,7 +359,7 @@ async function playbook(flags, action, ref, print, warn) {
   const claudeJson = (await readJson(claudeJsonPath(home))) ?? {};
   const global = await scanGlobal({ home, claudeDir, claudeJson });
   // The project as a sync reads it: every folder in it Claude Code ran in, as well as this one.
-  const known = here ? (await findProjects({ home, claudeDir, claudeJson, cwd: process.cwd() })).find((entry) => entry.root === here.root) : null;
+  const known = here ? (await findProjects({ home, claudeDir, claudeJson, cwd: process.cwd(), restored: config.folders })).find((entry) => entry.root === here.root) : null;
   const folders = here ? [...new Set([here.root, ...(known?.folders ?? []), process.cwd()])] : [];
   const project = here ? await scanProject({ root: here.root, folders, claudeDir, claudeJson, tracked: await trackedFiles(here.root) }) : null;
   const body = { ref, global: global.items, project: project?.items ?? null, updates: action === "status" };
@@ -384,8 +391,8 @@ async function playbook(flags, action, ref, print, warn) {
 }
 
 /** This computer's projects, as the sync finds them. */
-async function knownProjects(home, claudeDir) {
-  return findProjects({ home, claudeDir, claudeJson: (await readJson(claudeJsonPath(home))) ?? {}, cwd: process.cwd() });
+async function knownProjects(home, claudeDir, config) {
+  return findProjects({ home, claudeDir, claudeJson: (await readJson(claudeJsonPath(home))) ?? {}, cwd: process.cwd(), restored: config?.folders });
 }
 
 /**
@@ -410,7 +417,7 @@ async function backup(flags, print, warn) {
     ? ((await call(site, config.key, "GET", `/api/v1/plan?device=${encodeURIComponent(config.device.id)}`, undefined, VERSION)).device ?? config.device)
     : { id: null, slug: "this-computer", name: "this computer" };
   const claudeJson = (await readJson(claudeJsonPath(home))) ?? {};
-  const projects = await knownProjects(home, claudeDir);
+  const projects = await knownProjects(home, claudeDir, config);
   const allowed = (Array.isArray(flags.allow) ? flags.allow : []).map((path) => path.trim()).filter(Boolean);
   // The repository is remembered as soon as a push has gone through, whatever the site answers after,
   // with the files the user allowed despite a finding, each by the hash of what was allowed.
@@ -433,9 +440,13 @@ async function restore(flags, print, warn) {
   const home = homedir();
   const claudeDir = claudeFolder(home);
   const answer = await call(site, config.key, "GET", `/api/v1/plan?device=${encodeURIComponent(config.device.id)}`, undefined, VERSION);
-  const projects = (answer.tasks ?? []).some((task) => task.project) ? await knownProjects(home, claudeDir) : [];
+  const projects = (answer.tasks ?? []).some((task) => task.project) ? await knownProjects(home, claudeDir, config) : [];
   const plan = await localPlan(answer, { claudeDir, projects, deviceSlug: answer.device?.slug ?? config.device.slug });
-  await runRestore({ plan, claudeDir, config, flags, version: VERSION, print, warn });
+  const { folders } = await runRestore({ plan, claudeDir, config, flags, version: VERSION, print, warn });
+  // A clone Claude Code has not been opened in yet is otherwise one no sync reads, and its copy task would never close.
+  const remembered = Array.isArray(config.folders) ? config.folders : [];
+  const added = [...folders].filter((folder) => !remembered.includes(folder));
+  if (added.length) await writeConfig({ ...config, folders: [...remembered, ...added] });
 }
 
 /** Installs or updates the skillcellar skill without asking: the command itself is the yes. */
@@ -482,6 +493,8 @@ export async function main(argv, toOut = console.log, toErr = console.error) {
         repo: { type: "string" },
         ssh: { type: "boolean" },
         from: { type: "string" },
+        "take-backup": { type: "boolean" },
+        "from-backup": { type: "string", multiple: true },
         allow: { type: "string", multiple: true },
         help: { type: "boolean", short: "h" },
         version: { type: "boolean", short: "v" },

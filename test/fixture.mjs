@@ -29,10 +29,13 @@ export async function makeComputer() {
 
   await skill(skills, "my-notes");
   await file(join(skills, "my-notes", "references", "a.md"), "A reference.\n");
-  for (const skipped of ["learned", "synced", ".hidden", "drafts-workspace"]) await skill(skills, skipped);
+  for (const skipped of ["learned", "synced", ".hidden"]) await skill(skills, skipped);
   await skill(join(skills, "collection"), "inner");
+  // skill-creator's eval workspace: SKILL.md copies deeper inside, none of its own.
+  await skill(join(skills, "drafts-workspace", "iteration-1"), "with_skill");
   await skill(skills, "bad name");
-  await skill(join(home, ".agents", "skills"), "react-components");
+  // A SKILL.md can name a skill otherwise than its folder; npx skills matches on that name.
+  await file(join(home, ".agents", "skills", "react-components", "SKILL.md"), "---\nname: react:components\ndescription: A test skill.\n---\n");
   await symlink(join(home, ".agents", "skills", "react-components"), join(skills, "react-components"));
   await file(
     join(home, ".agents", ".skill-lock.json"),
