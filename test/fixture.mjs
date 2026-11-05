@@ -137,13 +137,22 @@ export const PLANTED = {
   path: "plantedPathKey0123456789",
 };
 
+/** Whether files keep POSIX modes here, such as 0600 or an executable bit: Windows keeps none. */
+export const POSIX_MODES = process.platform !== "win32";
+
 /** The folder name Claude Code keeps a folder's sessions under. */
 export const sessionName = (path) => path.replace(/[^A-Za-z0-9]/g, "-");
 
-/** Runs the CLI as a user would, in `cwd`, with only the environment given (and PATH, for git). */
+/**
+ * Runs the CLI as a user would, in `cwd`, with only the environment given (and PATH, for git). On
+ * Windows the home folder comes from USERPROFILE and the config folder from APPDATA, not HOME, so both
+ * point into the made-up home too: left out, a run reads and writes the real user's login and files.
+ */
 export function run(args, { cwd, env, input }) {
+  if (!env?.HOME) throw new Error("run() needs a made-up HOME, or the CLI reads the real user's files.");
+  const home = { USERPROFILE: env.HOME, APPDATA: join(env.HOME, ".config") };
   return new Promise((done) => {
-    const child = execFile(process.execPath, [BIN, ...args], { cwd, env: { PATH: process.env.PATH, ...env } }, (error, stdout, stderr) =>
+    const child = execFile(process.execPath, [BIN, ...args], { cwd, env: { PATH: process.env.PATH, ...home, ...env } }, (error, stdout, stderr) =>
       done({ code: error ? error.code : 0, stdout, stderr }),
     );
     child.stdin.end(input ?? "");

@@ -117,7 +117,7 @@ describe("skillcellar playbook apply", () => {
     expect(dry.code).toBe(0);
     const listed = dry.stdout
       .split("\n")
-      .filter((line) => line.startsWith("  /"))
+      .filter((line) => line.startsWith(`  ${computer.base}`))
       .map((line) => line.trim())
       .sort();
     expect(dry.stdout).toContain(`Would write ${listed.length} files:`);

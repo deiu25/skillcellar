@@ -6,7 +6,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { collectBackup, findSecretsIn, parseBackupRepo, placeholder, sanitizeServer, sanitizeUrl } from "../src/backup.mjs";
-import { makeComputer, PLANTED, run, sessionName } from "./fixture.mjs";
+import { makeComputer, PLANTED, POSIX_MODES, run, sessionName } from "./fixture.mjs";
 
 const KEY = `skc_${"a".repeat(64)}`;
 const LAPTOP = { id: "9b8a7c6d-5e4f-4a3b-8c2d-1e0f9a8b7c6d", slug: "laptop", name: "Laptop" };
@@ -510,7 +510,7 @@ describe("skillcellar restore", () => {
     // The desk's global CLAUDE.md, replaced with --force, is the pinned commit's, not the laptop's newer one.
     expect(await readFile(join(desk.home, ".claude", "CLAUDE.md"), "utf8")).toBe(claudeBefore);
     expect(await readFile(join(desk.home, ".claude", "skills", "my-notes", "scripts", "run.sh"), "utf8")).toBe("#!/bin/sh\necho hi\n");
-    expect((await stat(join(desk.home, ".claude", "skills", "my-notes", "scripts", "run.sh"))).mode & 0o111).not.toBe(0);
+    if (POSIX_MODES) expect((await stat(join(desk.home, ".claude", "skills", "my-notes", "scripts", "run.sh"))).mode & 0o111).not.toBe(0);
   });
 
   it("restores nothing through a link in the backup, nothing whose hash differs from the report, and nothing over the skillcellar skill", async () => {

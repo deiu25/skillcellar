@@ -2,7 +2,7 @@ import { mkdir, readFile, rm, stat, symlink, writeFile } from "node:fs/promises"
 import { createServer } from "node:http";
 import { join } from "node:path";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
-import { makeComputer, run } from "./fixture.mjs";
+import { makeComputer, POSIX_MODES, run } from "./fixture.mjs";
 
 const KEY = `skc_${"a".repeat(64)}`;
 const LAPTOP = { id: "9b8a7c6d-5e4f-4a3b-8c2d-1e0f9a8b7c6d", slug: "laptop", name: "Laptop" };
@@ -130,7 +130,7 @@ describe("skillcellar pull", () => {
     expect(code).toBe(0);
     expect(stdout).toContain(`Pulled ada/invoices, version 3, into ${folder}.`);
     expect(await readFile(join(folder, "SKILL.md"), "utf8")).toBe("---\nname: invoices\n---\n");
-    expect((await stat(join(folder, "scripts", "run.sh"))).mode & 0o777).toBe(0o755);
+    if (POSIX_MODES) expect((await stat(join(folder, "scripts", "run.sh"))).mode & 0o777).toBe(0o755);
 
     const again = await run(["pull", "ada/invoices"], { cwd: computer.home, env: env() });
     expect(again.code).toBe(1);

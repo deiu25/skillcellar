@@ -4,7 +4,7 @@ import { createServer } from "node:http";
 import { join } from "node:path";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { syncPayloadSchema } from "@/lib/sync/schemas";
-import { LOCK_HASH, makeComputer, PLANTED, run, sessionName, TREE_HASH } from "./fixture.mjs";
+import { LOCK_HASH, makeComputer, PLANTED, POSIX_MODES, run, sessionName, TREE_HASH } from "./fixture.mjs";
 
 const KEY = `skc_${"a".repeat(64)}`;
 const REVOKED = `skc_${"b".repeat(64)}`;
@@ -341,7 +341,8 @@ describe("skillcellar sync --dry-run", () => {
     expect(stderr).toContain("There is no Claude Code folder at");
   });
 
-  it("prints a folder's name without the control characters in it", async () => {
+  // Windows refuses a control character in a file's name, so no folder can carry one there.
+  it.skipIf(!POSIX_MODES)("prints a folder's name without the control characters in it", async () => {
     const escape = String.fromCharCode(27);
     const other = await another(async ({ home }) => {
       const folder = join(home, ".claude", "skills", `odd${escape}[2Jname`);
@@ -362,8 +363,10 @@ describe("skillcellar login and sync", () => {
     expect(stdout).toContain("This computer syncs as Laptop.");
 
     const path = join(computer.home, ".config", "skillcellar", "config.json");
-    expect((await stat(path)).mode & 0o777).toBe(0o600);
-    expect((await stat(join(path, ".."))).mode & 0o777).toBe(0o700);
+    if (POSIX_MODES) {
+      expect((await stat(path)).mode & 0o777).toBe(0o600);
+      expect((await stat(join(path, ".."))).mode & 0o777).toBe(0o700);
+    }
     expect(JSON.parse(await readFile(path, "utf8"))).toEqual({ site, key: KEY, device: LAPTOP });
   });
 
