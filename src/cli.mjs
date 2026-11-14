@@ -15,6 +15,7 @@ import { checkProjectSkills, installPulled, PULL_REF_RE, readPulled } from "./pu
 import { runRestore } from "./restore.mjs";
 import { readJson, scanGlobal, scanProject } from "./scan.mjs";
 import { installSkill, skillFolder, skillState } from "./skill.mjs";
+import { detectTech, loadRules, techChoice, techServed } from "./tech.mjs";
 
 const DEFAULT_SITE = "https://skillcellar.com";
 const VERSION = JSON.parse(await readFile(new URL("../package.json", import.meta.url), "utf8")).version;
@@ -63,6 +64,11 @@ Usage:
       missing with how to install it. It reads this computer as sync does, and the site keeps none of it.
   skillcellar skill
       Install or update the skillcellar skill, which tells Claude Code how to carry out your tasks.
+  skillcellar tech [on|off]
+      Turn on or off reporting each project's technologies at sync, such as nextjs or postgres:
+      this computer checks your projects against the site's public list at <site>/tech.json and
+      sends only the ids that match, never a package's name, a file or a path. Off, the next sync
+      of the whole computer removes the ones the site has. Alone, it says which it is.
   skillcellar backup [--repo <owner>/<repo>] [--ssh] [--allow <file>] [--dry-run]
       Push this computer's memory files, rules, agents, MCP config (every env and header value,
       address credential and key-like argument replaced by a \${NAME} placeholder) and skills'
@@ -158,6 +164,16 @@ async function offerSkill(print) {
   else print(`The skillcellar skill is not ${state === "missing" ? "installed" : "up to date"}; run skillcellar skill to ${verb.toLowerCase()} it.`);
 }
 
+/** The one question that turns technologies on: nothing about them leaves this computer before a yes. */
+const techQuestion = (site) =>
+  `Also report each project's technologies, such as nextjs or postgres, so SkillCellar can show what fits each project? This computer checks your projects against the site's public list at ${new URL(site).host}/tech.json and sends only the ids that match, never a package's name, a file or a path. Change it any time with skillcellar tech on or off. [y/N] `;
+
+const askTech = async (site) => /^y(es)?$/i.test(await ask(techQuestion(site)));
+
+/** What turning technologies on or off just did, in one line. */
+const techSaved = (tech, site) =>
+  tech === "on" ? `Technologies on: each sync reports your projects' technologies as ids from ${new URL(site).host}/tech.json.` : "Technologies off: run skillcellar tech on to report them.";
+
 async function login(flags, print) {
   const site = siteOrigin(flags.site ?? process.env.SKILLCELLAR_URL ?? DEFAULT_SITE);
   if (!site) throw new UsageError("--site must be an https address, such as https://skillcellar.com, or http on this computer for development.");
@@ -169,10 +185,19 @@ async function login(flags, print) {
   const earlier = await readConfig().catch(() => null);
   const backup = earlier?.site === site && earlier.backup ? { backup: earlier.backup } : {};
   const folders = Array.isArray(earlier?.folders) ? { folders: earlier.folders } : {};
-  await writeConfig({ site, key, device: { id: device.id, slug: device.slug, name: device.name }, ...backup, ...folders });
+  // So is the answer about technologies, which is this site's to know.
+  const tech = earlier?.site === site && typeof earlier.tech === "string" ? { tech: earlier.tech } : {};
+  const saved = { site, key, device: { id: device.id, slug: device.slug, name: device.name }, ...backup, ...folders, ...tech };
+  await writeConfig(saved);
   const who = library.account?.email ? ` as ${library.account.email}` : "";
   print(`Signed in to ${new URL(site).host}${who}. This computer syncs as ${device.name}.`);
   await offerSkill(print);
+  // Asked here as well: a sync Claude Code runs has no terminal to ask at.
+  if (!tech.tech && interactive()) {
+    const on = (await askTech(site)) ? "on" : "off";
+    await writeConfig({ ...saved, tech: on });
+    print(techSaved(on, site));
+  }
 }
 
 const plural = (n, word, words = `${word}s`) => `${n} ${n === 1 ? word : words}`;
@@ -227,6 +252,21 @@ async function sync(flags, print, warn) {
   // Read from the wrong folder, a sync would report nothing and remove what the last one reported.
   await checkClaudeFolder(claudeDir);
 
+  // Technologies go only after a yes, and only to a site that serves its list: one without it gets
+  // the payload it always had, and keeps what it holds.
+  const choice = await techChoice(config?.tech, Boolean(config) && !dryRun && interactive(), () => askTech(site));
+  if (choice.asked) {
+    await writeConfig({ ...config, tech: choice.tech });
+    print(techSaved(choice.tech, site));
+  }
+  // Taking them back needs no rules, only a site that serves the list, whatever its version.
+  const rules = choice.tech === "on" && site ? await loadRules(site, VERSION) : null;
+  const clearing = choice.tech === "clearing" && site !== null && (await techServed(site, VERSION));
+  if (site && ((choice.tech === "on" && !rules) || (choice.tech === "clearing" && !clearing))) {
+    warn(`Technologies not ${choice.tech === "on" ? "reported" : "removed"} this time: ${new URL(site).host}/tech.json could not be read. The site keeps what it had.`);
+  }
+  const reportTech = rules !== null;
+
   const claudeJson = (await readJson(claudeJsonPath(home))) ?? {};
   const cwd = process.cwd();
   const whole = flags.project === undefined;
@@ -251,8 +291,9 @@ async function sync(flags, print, warn) {
       continue;
     }
     let scanned;
+    const tracked = await trackedFiles(project.root);
     try {
-      scanned = await scanProject({ root: project.root, folders: [...project.folders], claudeDir, claudeJson, tracked: await trackedFiles(project.root) });
+      scanned = await scanProject({ root: project.root, folders: [...project.folders], claudeDir, claudeJson, tracked });
     } catch (error) {
       // One project's broken file stops only that project in a sync of the whole computer.
       if (!whole) throw error;
@@ -261,7 +302,15 @@ async function sync(flags, print, warn) {
       continue;
     }
     skipped.push(...scanned.skipped);
-    const place = { scope: "project", project: { name: project.name, repo: project.repo, remote: project.remote }, items: scanned.items };
+    // The site keeps a project's technologies only where the device reports something, so a place
+    // with nothing lists none; one the CLI could not read lists nothing at all, and keeps what the site had.
+    let tech = {};
+    if (reportTech) {
+      const found = scanned.items.length ? await detectTech(rules, project.root, tracked) : [];
+      if (found) tech = { tech: found };
+      else warn(`Technologies of ${project.name} not read this time. The site keeps what it had there.`);
+    }
+    const place = { scope: "project", project: { name: project.name, repo: project.repo, remote: project.remote }, items: scanned.items, ...tech };
     // A complete sync replaces every place on the device, so a project with nothing in it needs no place.
     if (whole && !scanned.items.length) empty.push(place);
     else places.push(place);
@@ -282,8 +331,15 @@ async function sync(flags, print, warn) {
   }
 
   const device = config?.device.id ?? null;
-  const payload = { device, complete, places: [{ scope: "global", project: null, items: global.items }, ...places] };
-  const items = payload.places.reduce((total, place) => total + place.items.length, 0);
+  const payload = { device, complete, ...(reportTech || clearing ? { tech: reportTech } : {}), places: [{ scope: "global", project: null, items: global.items }, ...places] };
+  // A project's technologies count as items on the site; past the cap with them, the sync goes without.
+  const counted = (withTech) => payload.places.reduce((total, place) => total + place.items.length + (withTech ? (place.tech?.length ?? 0) : 0), 0);
+  let items = counted(true);
+  if (items > ITEMS_PER_SYNC && counted(false) <= ITEMS_PER_SYNC) {
+    payload.places = payload.places.map((place) => Object.fromEntries(Object.entries(place).filter(([key]) => key !== "tech")));
+    items = counted(false);
+    warn(`Technologies not reported this time: with them, this sync passes the ${ITEMS_PER_SYNC} items one sync takes. The site keeps what it had.`);
+  }
   if (items > ITEMS_PER_SYNC) {
     throw new Error(`This computer has ${items} items, and one sync takes ${ITEMS_PER_SYNC}. Sync the projects you need from their folders with --project <name>.`);
   }
@@ -294,6 +350,12 @@ async function sync(flags, print, warn) {
   }
   const result = await call(site, config.key, "POST", "/api/v1/sync", payload, VERSION);
   print(summary(payload, result, config.device.name, whole));
+  if (reportTech && typeof result.tech === "number") print(`Reported the technologies of ${plural(result.tech, "project")}.`);
+  // Taken back everywhere once a sync of the whole computer has gone through.
+  if (clearing && complete) {
+    await writeConfig({ ...config, tech: "off" });
+    print(`Removed this computer's technologies from ${new URL(site).host}.`);
+  }
   for (const note of Array.isArray(result.left) ? result.left : []) warn(`Left out ${note}`);
   const closed = Array.isArray(result.closed) ? result.closed : [];
   if (closed.length) print(closedLine(closed));
@@ -449,6 +511,28 @@ async function restore(flags, print, warn) {
   if (added.length) await writeConfig({ ...config, folders: [...remembered, ...added] });
 }
 
+/**
+ * Turns reporting technologies on or off, or says which it is. Off after they were on, the site
+ * still has them until a sync of the whole computer takes them back ("clearing").
+ */
+async function tech(word, print) {
+  const { config, site } = await signedIn();
+  const host = new URL(site).host;
+  if (word === undefined) {
+    const state = {
+      on: `This computer reports each project's technologies at every sync, as ids from ${host}/tech.json. Run skillcellar tech off to stop.`,
+      clearing: `Technologies are off. The next sync of the whole computer removes this computer's technologies from ${host}.`,
+      off: "This computer does not report its projects' technologies. Run skillcellar tech on to start.",
+    }[config.tech];
+    print(state ?? "Technologies are not reported: you have not been asked yet. A sync at a terminal asks, or run skillcellar tech on.");
+    return;
+  }
+  if (word !== "on" && word !== "off") throw new UsageError("Run tech on or tech off, or tech alone to see which it is.");
+  const next = word === "on" ? "on" : config.tech === "on" || config.tech === "clearing" ? "clearing" : "off";
+  await writeConfig({ ...config, tech: next });
+  print(next === "clearing" ? `Technologies off: the next sync of the whole computer removes this computer's technologies from ${host}.` : techSaved(next, site));
+}
+
 /** Installs or updates the skillcellar skill without asking: the command itself is the yes. */
 async function skill(print) {
   const claudeDir = claudeFolder(homedir());
@@ -515,8 +599,8 @@ export async function main(argv, toOut = console.log, toErr = console.error) {
     return flags.help ? 0 : 2;
   }
   try {
-    // Only pull takes an argument, the skill it installs, and playbook two: what to do, and with which playbook.
-    const [action, ref, ...rest] = command === "playbook" ? extra : command === "pull" ? [undefined, ...extra] : [undefined, undefined, ...extra];
+    // Only pull and tech take an argument, the skill it installs or on or off, and playbook two: what to do, and with which playbook.
+    const [action, ref, ...rest] = command === "playbook" ? extra : command === "pull" || command === "tech" ? [undefined, ...extra] : [undefined, undefined, ...extra];
     if (rest.length) throw new UsageError(`Unexpected ${rest.join(" ")}.`);
     if (command === "login") await login(flags, print);
     else if (command === "sync") await sync(flags, print, warn);
@@ -525,6 +609,7 @@ export async function main(argv, toOut = console.log, toErr = console.error) {
     else if (command === "pull") await pull(flags, ref, print);
     else if (command === "playbook") await playbook(flags, action, ref, print, warn);
     else if (command === "skill") await skill(print);
+    else if (command === "tech") await tech(ref, print);
     else if (command === "backup") await backup(flags, print, warn);
     else if (command === "restore") await restore(flags, print, warn);
     else throw new UsageError(`Unknown command ${command}.`);

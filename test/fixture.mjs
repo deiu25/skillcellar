@@ -126,6 +126,8 @@ export async function makeComputer() {
     }),
   );
   await file(join(project, ".mcp.json"), JSON.stringify({ mcpServers: { db: { command: "uvx", args: ["--from", "git+https://example.com/x", "mcp-server-postgres"], env: { PGPASSWORD: PLANTED.env } } } }));
+  // A Next.js app with a private package of its own, whose name a sync with technologies on may never send.
+  await file(join(project, "package.json"), JSON.stringify({ name: "app", dependencies: { next: "16.0.0", [PLANTED.dependency]: "1.0.0" } }));
   return { base, home, project, notes };
 }
 
@@ -138,6 +140,7 @@ export const PLANTED = {
   query: "PLANTED-QUERY",
   password: "PLANTED-PASSWORD",
   path: "plantedPathKey0123456789",
+  dependency: "planted-private-dependency",
 };
 
 /** Whether files keep POSIX modes here, such as 0600 or an executable bit: Windows keeps none. */
