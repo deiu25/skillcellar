@@ -38,7 +38,7 @@ const pickLines = (pick) => [`  ${field(pick.name, 80)}: ${field(pick.tagline)}`
 export function describeRecommendations(answer, project) {
   const name = field(project, 80);
   if (!answer.tech.length) return [`Found none of the technologies on the site's list in ${name}, so there is nothing to recommend.`];
-  const lines = [`${name} uses ${answer.tech.map((entry) => field(entry.name, 40)).join(", ")}.`];
+  const lines = [`Found in ${name}: ${answer.tech.map((entry) => field(entry.name, 40)).join(", ")}.`];
   if (!answer.groups.length && !answer.more && !answer.similar.length && !answer.playbooks.length) {
     return [...lines, "Nothing in the catalog fits these technologies that this computer lacks here or globally."];
   }

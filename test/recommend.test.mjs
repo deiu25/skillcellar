@@ -69,7 +69,7 @@ describe("skillcellar recommend", () => {
     const { code, stdout, stderr } = await run(["recommend"], { cwd: computer.project, env: env() });
     expect(stderr).toBe("");
     expect(code).toBe(0);
-    expect(stdout).toContain("Ada/App uses Next.js, React");
+    expect(stdout).toContain("Found in Ada/App: Next.js, React");
     expect(stdout).toContain("Because it uses Next.js:");
     expect(stdout).toContain(getSkill("next-devtools-mcp").name);
     expect(stdout).toContain(getSkill("next-devtools-mcp").install.command);
@@ -107,7 +107,7 @@ describe("skillcellar recommend", () => {
     await writeFile(join(blog, "package.json"), JSON.stringify({ dependencies: { astro: "5.0.0" } }));
     const { code, stdout } = await run(["recommend"], { cwd: blog, env: env() });
     expect(code).toBe(0);
-    expect(stdout).toContain("blog uses Astro");
+    expect(stdout).toContain("Found in blog: Astro");
     const body = JSON.parse(sent()[0].text);
     expect(body.tech).toContain("astro");
     expect(body.project).toEqual([]);
@@ -172,6 +172,10 @@ describe("describeRecommendations", () => {
     expect(describeRecommendations(recommendAnswer([], []), "app")).toEqual(["Found none of the technologies on the site's list in app, so there is nothing to recommend."]);
     const nothing = { ...recommendAnswer(["nextjs"], []), groups: [], more: 0, similar: [], similarMore: 0, playbooks: [] };
     expect(describeRecommendations(nothing, "app")).toContain("Nothing in the catalog fits these technologies that this computer lacks here or globally.");
+  });
+
+  it("opens with what it found, in words that read for a trait as for a product", () => {
+    expect(describeRecommendations(recommendAnswer(["obsidian"], []), "notes")[0]).toBe("Found in notes: Obsidian vault.");
   });
 
   it("counts what the caps left out as the project's page does", () => {
