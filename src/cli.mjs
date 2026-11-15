@@ -12,6 +12,7 @@ import { applyPlaybook, cautionLine, describeStatus, readPlaybook } from "./play
 import { findProject, trackedFiles } from "./project.mjs";
 import { ask, askSecret, firstLine, interactive } from "./prompt.mjs";
 import { checkProjectSkills, installPulled, PULL_REF_RE, readPulled } from "./pull.mjs";
+import { describeRecommendations, readRecommendations } from "./recommend.mjs";
 import { runRestore } from "./restore.mjs";
 import { readJson, scanGlobal, scanProject } from "./scan.mjs";
 import { installSkill, skillFolder, skillState } from "./skill.mjs";
@@ -62,13 +63,20 @@ Usage:
       List which of a playbook's skills this computer has, in the project you are in and globally
       (only globally with --global): installed, outdated with the command that updates it, or
       missing with how to install it. It reads this computer as sync does, and the site keeps none of it.
+  skillcellar recommend [--json]
+      List the catalog's skills, plugins and MCP servers that fit the project you are in, by the
+      technologies this computer finds in it, leaving out what it has there or globally: each grouped
+      pick with why, its install command and its page. It needs technologies on, sends the names of the
+      skills, plugins and MCP servers sync would report here and globally, with where each skill or
+      plugin came from, and the site keeps none of it. --json prints the site's answer as JSON,
+      with the project's name and its folder here.
   skillcellar skill
       Install or update the skillcellar skill, which tells Claude Code how to carry out your tasks.
   skillcellar tech [on|off]
-      Turn on or off reporting each project's technologies at sync, such as nextjs or postgres:
-      this computer checks your projects against the site's public list at <site>/tech.json and
-      sends only the ids that match, never a package's name, a file or a path. Off, the next sync
-      of the whole computer removes the ones the site has. Alone, it says which it is.
+      Turn on or off reporting each project's technologies at sync and recommend, such as nextjs or
+      postgres: this computer checks your projects against the site's public list at <site>/tech.json
+      and sends only the ids that match, never a package's name, a file or a path. Off, the next
+      sync of the whole computer removes the ones the site has. Alone, it says which it is.
   skillcellar backup [--repo <owner>/<repo>] [--ssh] [--allow <file>] [--dry-run]
       Push this computer's memory files, rules, agents, MCP config (every env and header value,
       address credential and key-like argument replaced by a \${NAME} placeholder) and skills'
@@ -172,7 +180,7 @@ const askTech = async (site) => /^y(es)?$/i.test(await ask(techQuestion(site)));
 
 /** What turning technologies on or off just did, in one line. */
 const techSaved = (tech, site) =>
-  tech === "on" ? `Technologies on: each sync reports your projects' technologies as ids from ${new URL(site).host}/tech.json.` : "Technologies off: run skillcellar tech on to report them.";
+  tech === "on" ? `Technologies on: sync and recommend send your projects' technologies as ids from ${new URL(site).host}/tech.json.` : "Technologies off: run skillcellar tech on to report them.";
 
 async function login(flags, print) {
   const site = siteOrigin(flags.site ?? process.env.SKILLCELLAR_URL ?? DEFAULT_SITE);
@@ -403,6 +411,55 @@ async function pull(flags, ref, print) {
 }
 
 /**
+ * What this computer has globally and, inside a project, there, scanned as a sync scans them, with
+ * the project's files its git tracks; the project's are null outside one.
+ */
+async function scanHere(home, claudeDir, config, here) {
+  const claudeJson = (await readJson(claudeJsonPath(home))) ?? {};
+  const global = await scanGlobal({ home, claudeDir, claudeJson });
+  if (!here) return { global, project: null, tracked: null };
+  // The project as a sync reads it: every folder in it Claude Code ran in, as well as this one.
+  const known = (await findProjects({ home, claudeDir, claudeJson, cwd: process.cwd(), restored: config.folders })).find((entry) => entry.root === here.root);
+  const folders = [...new Set([here.root, ...(known?.folders ?? []), process.cwd()])];
+  const tracked = await trackedFiles(here.root);
+  return { global, project: await scanProject({ root: here.root, folders, claudeDir, claudeJson, tracked }), tracked };
+}
+
+/**
+ * The catalog's picks for the project the command runs in, worked out on the site from the
+ * technologies found in its files and what this computer has there and globally, of which the site
+ * keeps nothing. The ids go only once technologies are on; with --json, the project's folder here is
+ * added, which the site never gets.
+ */
+async function recommend(flags, print, warn) {
+  const { config, site } = await signedIn();
+  const home = homedir();
+  const claudeDir = claudeFolder(home);
+  await checkClaudeFolder(claudeDir);
+  const here = await findProject(process.cwd(), home);
+  if (!here) throw new UsageError("Run recommend inside a project's folder, not in your home folder.");
+  const choice = await techChoice(config.tech, interactive(), () => askTech(site));
+  if (choice.asked) {
+    await writeConfig({ ...config, tech: choice.tech });
+    (flags.json ? warn : print)(techSaved(choice.tech, site));
+  }
+  if (choice.tech !== "on") throw new Error("Recommendations come from a project's technologies, and this computer does not send them. Run skillcellar tech on, then recommend again.");
+  const rules = await loadRules(site, VERSION);
+  if (!rules) throw new Error(`${new URL(site).host}/tech.json could not be read, or this version cannot read it. Try again in a moment, or run npx skillcellar@latest recommend.`);
+
+  const { global, project, tracked } = await scanHere(home, claudeDir, config, here);
+  const tech = await detectTech(rules, here.root, tracked);
+  if (!tech) throw new Error(`The technologies of ${here.name} could not be read this time. Try again.`);
+  // Only what tells which catalog entry an item is: memory files, agents, hashes and what an MCP server runs stay here.
+  const entries = (items) =>
+    items.filter((item) => item.kind === "skill" || item.kind === "plugin" || item.kind === "mcp").map(({ kind, name, source, skillPath }) => ({ kind, name, source, skillPath }));
+  const body = { tech, global: entries(global.items), project: entries(project.items) };
+  const answer = readRecommendations(await call(site, config.key, "POST", "/api/v1/recommend", body, VERSION), site);
+  if (flags.json) print(JSON.stringify({ project: { name: here.name, folder: here.root }, ...answer }, null, 2));
+  else for (const line of describeRecommendations(answer, here.name)) print(line);
+}
+
+/**
  * Applies a playbook to the project the command runs in, or globally, or prints where this
  * computer stands with it. Either way the site checks it against what this computer has now,
  * scanned as a sync scans it, and keeps none of it.
@@ -418,12 +475,7 @@ async function playbook(flags, action, ref, print, warn) {
   if (action === "apply" && flags.global !== true && !here) throw new UsageError("Run playbook apply inside the project's folder, or add --global to apply it in ~/.claude/skills.");
   if (action === "apply" && here) await checkProjectSkills(here.root);
 
-  const claudeJson = (await readJson(claudeJsonPath(home))) ?? {};
-  const global = await scanGlobal({ home, claudeDir, claudeJson });
-  // The project as a sync reads it: every folder in it Claude Code ran in, as well as this one.
-  const known = here ? (await findProjects({ home, claudeDir, claudeJson, cwd: process.cwd(), restored: config.folders })).find((entry) => entry.root === here.root) : null;
-  const folders = here ? [...new Set([here.root, ...(known?.folders ?? []), process.cwd()])] : [];
-  const project = here ? await scanProject({ root: here.root, folders, claudeDir, claudeJson, tracked: await trackedFiles(here.root) }) : null;
+  const { global, project } = await scanHere(home, claudeDir, config, here);
   const body = { ref, global: global.items, project: project?.items ?? null, updates: action === "status" };
   const answer = readPlaybook(await call(site, config.key, "POST", "/api/v1/playbook", body, VERSION));
 
@@ -520,11 +572,11 @@ async function tech(word, print) {
   const host = new URL(site).host;
   if (word === undefined) {
     const state = {
-      on: `This computer reports each project's technologies at every sync, as ids from ${host}/tech.json. Run skillcellar tech off to stop.`,
+      on: `This computer sends each project's technologies at every sync, and the project's at every recommend, as ids from ${host}/tech.json. Run skillcellar tech off to stop.`,
       clearing: `Technologies are off. The next sync of the whole computer removes this computer's technologies from ${host}.`,
       off: "This computer does not report its projects' technologies. Run skillcellar tech on to start.",
     }[config.tech];
-    print(state ?? "Technologies are not reported: you have not been asked yet. A sync at a terminal asks, or run skillcellar tech on.");
+    print(state ?? "Technologies are not reported: you have not been asked yet. A sync or recommend at a terminal asks, or run skillcellar tech on.");
     return;
   }
   if (word !== "on" && word !== "off") throw new UsageError("Run tech on or tech off, or tech alone to see which it is.");
@@ -608,6 +660,7 @@ export async function main(argv, toOut = console.log, toErr = console.error) {
     else if (command === "check") await check(flags, print);
     else if (command === "pull") await pull(flags, ref, print);
     else if (command === "playbook") await playbook(flags, action, ref, print, warn);
+    else if (command === "recommend") await recommend(flags, print, warn);
     else if (command === "skill") await skill(print);
     else if (command === "tech") await tech(ref, print);
     else if (command === "backup") await backup(flags, print, warn);

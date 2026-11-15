@@ -295,7 +295,7 @@ describe("skillcellar sync with technologies", () => {
     expect((await tech()).stdout).toContain("not been asked");
     expect((await tech("on")).code).toBe(0);
     expect((await savedConfig()).tech).toBe("on");
-    expect((await tech()).stdout).toContain("reports each project's technologies");
+    expect((await tech()).stdout).toContain("sends each project's technologies at every sync");
     expect((await tech("maybe")).code).toBe(2);
     // Turned off before any sync reported them, nothing on the site needs removing.
     await config({ tech: "off" });
