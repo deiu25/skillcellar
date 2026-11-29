@@ -23,6 +23,10 @@
     "node": ">=20"
   },
   "homepage": "https://skillcellar.com",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/deiu25/skillcellar.git"
+  },
   "author": "Code Art Web Solutions S.R.L. (https://skillcellar.com)",
   "license": "MIT"
 }
