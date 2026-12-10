@@ -241,7 +241,7 @@ function summary(payload, result, deviceName, whole) {
 
 /** One line on what the computer has from its claude.ai account, or why it has nothing. */
 function accountLine(account) {
-  if (account.signIn === "other") return "Nothing from a claude.ai account: Claude Code is signed in another way here (an API key, Bedrock or Vertex).";
+  if (account.signIn === "other") return "Nothing from a claude.ai account: Claude Code is signed in another way here (an API key, Bedrock, Vertex or Foundry).";
   if (!account.synced) return "Nothing from your claude.ai account yet: Claude Code has not downloaded its skills and plugins here.";
   const n = (kind) => account.items.filter((item) => item.kind === kind).length;
   return `From your claude.ai account, listed apart: ${plural(n("skill"), "skill")} and ${plural(n("plugin"), "plugin")}.`;
