@@ -262,7 +262,8 @@ describe("skillcellar sync with technologies", () => {
   it("goes without technologies, saying so, when they would take the sync past its 5,000 items", async () => {
     await config({});
     const before = JSON.parse((await sync(["--dry-run"])).stdout);
-    const count = before.places.reduce((n, place) => n + place.items.length, 0);
+    // The claude.ai account's skills and plugins count toward the 5,000 too.
+    const count = before.account.items.length + before.places.reduce((n, place) => n + place.items.length, 0);
     const json = JSON.parse(await readFile(join(computer.home, ".claude.json"), "utf8"));
     const original = JSON.stringify(json);
     json.mcpServers = { ...json.mcpServers, ...Object.fromEntries(Array.from({ length: 5000 - count }, (_, n) => [`server-${n}`, { command: "node" }])) };
@@ -274,7 +275,7 @@ describe("skillcellar sync with technologies", () => {
       expect(stderr).toContain("with them, this sync passes the 5000 items one sync takes");
       expect(sent().tech).toBe(true);
       expect(sent().places.every((place) => place.tech === undefined)).toBe(true);
-      expect(sent().places.reduce((n, place) => n + place.items.length, 0)).toBe(5000);
+      expect(sent().account.items.length + sent().places.reduce((n, place) => n + place.items.length, 0)).toBe(5000);
     } finally {
       await writeFile(join(computer.home, ".claude.json"), original);
     }

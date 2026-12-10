@@ -65,6 +65,60 @@ export async function skillFolders(dir) {
   return folders.sort(byName);
 }
 
+// Set to anything but 0 or false, each points Claude Code at a cloud's models instead of a claude.ai account.
+const OTHER_SIGN_IN = ["CLAUDE_CODE_USE_BEDROCK", "CLAUDE_CODE_USE_VERTEX", "CLAUDE_CODE_USE_FOUNDRY"];
+const ACCOUNT_ID_RE = /^[A-Za-z0-9-]{1,64}$/;
+
+const isFolder = (path) => stat(path).then((found) => found.isDirectory(), () => false);
+
+/** The plugins in a folder of Claude Code's: each folder directly inside it with a .claude-plugin/plugin.json. */
+async function pluginFolders(dir) {
+  let entries;
+  try {
+    entries = await readdir(dir, { withFileTypes: true });
+  } catch (error) {
+    if (error?.code === "ENOENT") return [];
+    throw new Error(`Could not read ${dir}: ${error?.code ?? error}.`);
+  }
+  const names = [];
+  for (const { name } of entries) {
+    if (name.startsWith(".")) continue;
+    if ((await stat(join(dir, name, ".claude-plugin", "plugin.json")).catch(() => null))?.isFile()) names.push(name);
+  }
+  return names.sort();
+}
+
+/**
+ * The skills and plugins Claude Code downloaded from the claude.ai account this computer is signed
+ * in with: in skills/synced and plugins/synced, in the folder named after the account's
+ * organization and account ids in .claude.json, so another account's leftover folder is not read.
+ * Only each item's kind and name are reported, never the ids or the folder. A computer signed in
+ * another way (an API key, Bedrock, Vertex or Foundry) has none.
+ */
+export async function accountItems({ claudeDir, claudeJson, env }) {
+  const flagged = OTHER_SIGN_IN.some((name) => {
+    const value = env[name]?.trim().toLowerCase();
+    return Boolean(value) && value !== "0" && value !== "false";
+  });
+  const { organizationUuid, accountUuid } = claudeJson?.oauthAccount ?? {};
+  if (flagged || typeof accountUuid !== "string") return { account: { signIn: "other", synced: false, items: [] }, skipped: [] };
+  const notSynced = { account: { signIn: "claude-ai", synced: false, items: [] }, skipped: [] };
+  if (!ACCOUNT_ID_RE.test(accountUuid) || typeof organizationUuid !== "string" || !ACCOUNT_ID_RE.test(organizationUuid)) return notSynced;
+  const bucket = `${organizationUuid}_${accountUuid}`;
+  const skillsDir = join(claudeDir, "skills", "synced", bucket);
+  const pluginsDir = join(claudeDir, "plugins", "synced", bucket);
+  const [hasSkills, hasPlugins] = await Promise.all([isFolder(skillsDir), isFolder(pluginsDir)]);
+  if (!hasSkills && !hasPlugins) return notSynced;
+  const found = [
+    ...(await skillFolders(skillsDir)).map(({ name }) => ({ kind: "skill", name })),
+    ...(await pluginFolders(pluginsDir)).map((name) => ({ kind: "plugin", name })),
+  ];
+  return {
+    account: { signIn: "claude-ai", synced: true, items: found.filter(({ name }) => NAME_RE.test(name)) },
+    skipped: found.filter(({ name }) => !NAME_RE.test(name)).map(({ name }) => name),
+  };
+}
+
 const githubRepository = (owner, repo) =>
   GITHUB_NAME_RE.test(owner) && GITHUB_NAME_RE.test(repo) && ![owner, repo].includes(".") && ![owner, repo].includes("..")
     ? `https://github.com/${owner.toLowerCase()}/${repo.toLowerCase()}`

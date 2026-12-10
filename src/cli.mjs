@@ -14,7 +14,7 @@ import { ask, askSecret, firstLine, interactive } from "./prompt.mjs";
 import { checkProjectSkills, installPulled, PULL_REF_RE, readPulled } from "./pull.mjs";
 import { describeRecommendations, readRecommendations } from "./recommend.mjs";
 import { runRestore } from "./restore.mjs";
-import { readJson, scanGlobal, scanProject } from "./scan.mjs";
+import { accountItems, readJson, scanGlobal, scanProject } from "./scan.mjs";
 import { installSkill, skillFolder, skillState } from "./skill.mjs";
 import { detectTech, loadRules, techChoice, techServed } from "./tech.mjs";
 
@@ -24,6 +24,8 @@ const VERSION = JSON.parse(await readFile(new URL("../package.json", import.meta
 // site's SYNC_PLACES_MAX less one, and its SYNC_ITEMS_TOTAL_MAX.
 const PROJECTS_PER_SYNC = 299;
 const ITEMS_PER_SYNC = 5000;
+// The skills and plugins one sync takes from the claude.ai account: the site's ACCOUNT_ITEMS_MAX.
+const ACCOUNT_ITEMS_PER_SYNC = 200;
 
 const help = () => `skillcellar ${VERSION}: keeps your SkillCellar library's list of what this computer has installed,
 and hands Claude Code the tasks you queue for it on the site.
@@ -35,7 +37,8 @@ Usage:
   skillcellar sync [--project <name>] [--dry-run]
       Report what this computer has, globally and in every project Claude Code knows: skills,
       plugins, MCP servers, memory files and agents, by name and hash, in one request. The site
-      closes the tasks it then finds done.
+      closes the tasks it then finds done. The skills and plugins Claude Code downloads from your
+      claude.ai account are reported apart, by name only.
       --project <name>  report only the project you are in, under this name
       --dry-run         print what would be sent, and send nothing
   skillcellar plan [--json]
@@ -236,6 +239,14 @@ function summary(payload, result, deviceName, whole) {
   return `Synced ${deviceName}, globally and in ${projects}: ${counts.join(", ") || "nothing installed"}.${changes.length ? ` Since the last sync: ${changes.join(", ")}.` : ""}${manual}`;
 }
 
+/** One line on what the computer has from its claude.ai account, or why it has nothing. */
+function accountLine(account) {
+  if (account.signIn === "other") return "Nothing from a claude.ai account: Claude Code is signed in another way here (an API key, Bedrock or Vertex).";
+  if (!account.synced) return "Nothing from your claude.ai account yet: Claude Code has not downloaded its skills and plugins here.";
+  const n = (kind) => account.items.filter((item) => item.kind === kind).length;
+  return `From your claude.ai account, listed apart: ${plural(n("skill"), "skill")} and ${plural(n("plugin"), "plugin")}.`;
+}
+
 /**
  * Where Claude Code keeps its user settings, MCP servers and the projects it knows: ~/.claude.json,
  * or .claude.json in CLAUDE_CONFIG_DIR when that is set.
@@ -289,7 +300,8 @@ async function sync(flags, print, warn) {
   }
 
   const global = await scanGlobal({ home, claudeDir, claudeJson });
-  const skipped = [...global.skipped];
+  const fromAccount = await accountItems({ claudeDir, claudeJson, env: process.env });
+  const skipped = [...global.skipped, ...fromAccount.skipped];
   let places = [];
   const empty = [];
   const unread = new Set();
@@ -338,10 +350,24 @@ async function sync(flags, print, warn) {
     );
   }
 
+  const found = fromAccount.account;
+  const account = found.items.length > ACCOUNT_ITEMS_PER_SYNC ? { ...found, items: found.items.slice(0, ACCOUNT_ITEMS_PER_SYNC) } : found;
+  if (account !== found) {
+    warn(`Reported the first ${ACCOUNT_ITEMS_PER_SYNC} of the ${found.items.length} skills and plugins from your claude.ai account: one sync takes ${ACCOUNT_ITEMS_PER_SYNC}.`);
+  }
+
   const device = config?.device.id ?? null;
-  const payload = { device, complete, ...(reportTech || clearing ? { tech: reportTech } : {}), places: [{ scope: "global", project: null, items: global.items }, ...places] };
-  // A project's technologies count as items on the site; past the cap with them, the sync goes without.
-  const counted = (withTech) => payload.places.reduce((total, place) => total + place.items.length + (withTech ? (place.tech?.length ?? 0) : 0), 0);
+  const payload = {
+    device,
+    complete,
+    ...(reportTech || clearing ? { tech: reportTech } : {}),
+    account,
+    places: [{ scope: "global", project: null, items: global.items }, ...places],
+  };
+  // A project's technologies and the account's items count as items on the site; past the cap with
+  // technologies, the sync goes without them.
+  const counted = (withTech) =>
+    payload.account.items.length + payload.places.reduce((total, place) => total + place.items.length + (withTech ? (place.tech?.length ?? 0) : 0), 0);
   let items = counted(true);
   if (items > ITEMS_PER_SYNC && counted(false) <= ITEMS_PER_SYNC) {
     payload.places = payload.places.map((place) => Object.fromEntries(Object.entries(place).filter(([key]) => key !== "tech")));
@@ -358,6 +384,7 @@ async function sync(flags, print, warn) {
   }
   const result = await call(site, config.key, "POST", "/api/v1/sync", payload, VERSION);
   print(summary(payload, result, config.device.name, whole));
+  print(accountLine(account));
   if (reportTech && typeof result.tech === "number") print(`Reported the technologies of ${plural(result.tech, "project")}.`);
   // Taken back everywhere once a sync of the whole computer has gone through.
   if (clearing && complete) {

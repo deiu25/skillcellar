@@ -235,14 +235,17 @@ describe("skillcellar backup", () => {
     // The project's git tracks AGENTS.md; node_modules, the big file and the image are left out.
     expect(tree).not.toContain("devices/laptop/projects/ada-app/AGENTS.md");
     expect(tree.filter((path) => /node_modules|\.venv|ms-playwright|big\.json|image\.png/.test(path))).toEqual([]);
-    expect(tree.filter((path) => /\.hidden|learned|synced|drafts-workspace|bad name/.test(path))).toEqual([]);
+    // The claude.ai account's skills and plugins come with signing in, so they stay out, by name too.
+    expect(tree.filter((path) => /\.hidden|learned|synced|drafts-workspace|bad name|docx|humanizer|stale/.test(path))).toEqual([]);
 
     const mcp = JSON.parse(await show("private", "devices/laptop/global/mcp.json"));
     expect(mcp.mcpServers.docs).toEqual({ type: "stdio", command: "/usr/local/bin/npx", args: ["-y", "@upstash/context7-mcp@latest", "--api-key=${API_KEY}"], env: { CONTEXT7_KEY: "${CONTEXT7_KEY}" } });
     expect(mcp.mcpServers.vercel).toEqual({ type: "http", url: "https://${USERNAME}:${PASSWORD}@mcp.vercel.com/mcp?token=${TOKEN}", headers: { Authorization: "Bearer ${AUTHORIZATION}" } });
     expect(mcp.mcpServers.zapier.url).toBe("https://actions.zapier.com/mcp/${PATH_2}/sse");
     const everything = await Promise.all(tree.map((path) => show("private", path)));
-    for (const planted of [PLANTED.env, PLANTED.header, PLANTED.arg, PLANTED.query, PLANTED.password, PLANTED.path]) expect(everything.join("\n")).not.toContain(planted);
+    for (const planted of [PLANTED.env, PLANTED.header, PLANTED.arg, PLANTED.query, PLANTED.password, PLANTED.path, PLANTED.organization, PLANTED.account, PLANTED.email]) {
+      expect(everything.join("\n")).not.toContain(planted);
+    }
     expect((await show("private", "devices/laptop/projects/ada-app/mcp.json")).includes(PLANTED.env)).toBe(false);
 
     const manifest = JSON.parse(await show("private", "devices/laptop/manifest.json"));

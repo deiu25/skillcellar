@@ -64,6 +64,7 @@ Globally, in `~/.claude`:
 
 - `skills`: each folder with a SKILL.md of its own, whatever its name, skipping `learned`, `synced` and hidden folders, and skills nested deeper, such as in skill-creator's `*-workspace` folders; and the lock where `npx skills` records each skill's repository, folder and hash: `$XDG_STATE_HOME/skills/.skill-lock.json` when that variable is set, else `~/.agents/.skill-lock.json`.
 - `plugins/installed_plugins.json` and `known_marketplaces.json`: the plugins Claude Code lists as installed, and their marketplaces.
+- `skills/synced/<folder>` and `plugins/synced/<folder>`: the skills and plugins Claude Code downloads from the claude.ai account it is signed in with, from that account's folder only, named after `oauthAccount` in `~/.claude.json`. A computer with no claude.ai account there, or one that `CLAUDE_CODE_USE_BEDROCK`, `CLAUDE_CODE_USE_VERTEX` or `CLAUDE_CODE_USE_FOUNDRY` points at another provider, has none.
 - `CLAUDE.md`, `rules/**/*.md` and `agents/**/*.md`.
 - `~/.claude.json`: your MCP servers (`mcpServers`), and the projects Claude Code knows (`projects`), with their own MCP servers.
 
@@ -86,6 +87,8 @@ For each place, global or a project:
 - with technologies on, a project's technologies, as ids of the site's list, never a package's name.
 
 The project's name is the one you give with `--project`, else its git remote's `owner/repo`, else its folder's name, and a GitHub remote is also sent as the project's repository; the site keeps the name only as a slug, such as `owner-repo`, and a folder's name as you see it. It sends no path on your computer; a name it cannot send as it is, it lists and leaves out.
+
+Apart from the places, it sends whether the computer is signed in to Claude Code with a claude.ai account, and the name and kind of each skill and plugin Claude Code downloaded from that account, never the account's ids or email. Up to 200 of them, counted in the 5,000 items. The site lists them apart: signing in brings them, so nothing copies, backs up or restores them.
 
 ## Where it keeps the key
 

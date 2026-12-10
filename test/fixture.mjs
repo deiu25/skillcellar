@@ -78,6 +78,16 @@ export async function makeComputer() {
     }),
   );
 
+  // What Claude Code downloads from the claude.ai account it is signed in with, in a folder named
+  // after the account's ids, and another account's folder left from an earlier sign-in.
+  const bucket = `${PLANTED.organization}_${PLANTED.account}`;
+  await skill(join(skills, "synced", bucket), "docx");
+  await file(join(skills, "synced", bucket, "manifest.json"), JSON.stringify({ skills: [{ name: "docx", source: "anthropic" }] }));
+  await file(join(plugins, "synced", bucket, "humanizer", ".claude-plugin", "plugin.json"), JSON.stringify({ name: "humanizer" }));
+  await file(join(plugins, "synced", bucket, "humanizer.meta.json"), JSON.stringify({ marketplace_kind: "account_uploads" }));
+  await mkdir(join(plugins, "synced", bucket, ".in_use"), { recursive: true });
+  await skill(join(skills, "synced", "other-organization_other-account"), "stale");
+
   await git("init", "-q", project);
   await git("-C", project, "remote", "add", "origin", "git@github.com:Ada/App.git");
   await skill(join(project, ".claude", "skills"), "neon");
@@ -117,6 +127,7 @@ export async function makeComputer() {
   await file(
     join(home, ".claude.json"),
     JSON.stringify({
+      oauthAccount: { accountUuid: PLANTED.account, organizationUuid: PLANTED.organization, emailAddress: PLANTED.email },
       mcpServers: secretServers,
       projects: {
         [home]: { mcpServers: {} },
@@ -141,6 +152,9 @@ export const PLANTED = {
   password: "PLANTED-PASSWORD",
   path: "plantedPathKey0123456789",
   dependency: "planted-private-dependency",
+  organization: "planted-organization-0001",
+  account: "planted-account-0001",
+  email: "planted@example.com",
 };
 
 /** Whether files keep POSIX modes here, such as 0600 or an executable bit: Windows keeps none. */

@@ -182,6 +182,43 @@ describe("skillcellar sync --dry-run", () => {
     expect(syncPayloadSchema.safeParse({ ...JSON.parse(stdout), device: LAPTOP.id }).error).toBeUndefined();
   });
 
+  it("reports the skills and plugins Claude Code downloaded from the signed-in claude.ai account apart, by kind and name, and no other account's", async () => {
+    const { stdout } = await run(["sync", "--dry-run"], { cwd: computer.home, env: env() });
+    const payload = JSON.parse(stdout);
+    expect(payload.account).toEqual({
+      signIn: "claude-ai",
+      synced: true,
+      items: [
+        { kind: "skill", name: "docx" },
+        { kind: "plugin", name: "humanizer" },
+      ],
+    });
+    const everywhere = payload.places.flatMap(names);
+    for (const name of ["skill:docx", "skill:stale", "plugin:humanizer", "skill:synced"]) expect(everywhere).not.toContain(name);
+    expect(stdout).not.toContain("stale");
+  });
+
+  it("says a computer signed in another way has none: no claude.ai account in .claude.json, or Bedrock, Vertex or Foundry turned on", async () => {
+    const account = async (home, extra = {}) => JSON.parse((await run(["sync", "--dry-run"], { cwd: home, env: { HOME: home, ...extra } })).stdout).account;
+    const other = { signIn: "other", synced: false, items: [] };
+    expect(await account(computer.home, { CLAUDE_CODE_USE_BEDROCK: "1" })).toEqual(other);
+    expect(await account(computer.home, { CLAUDE_CODE_USE_VERTEX: "true" })).toEqual(other);
+    expect(await account(computer.home, { CLAUDE_CODE_USE_FOUNDRY: "1" })).toEqual(other);
+    expect((await account(computer.home, { CLAUDE_CODE_USE_BEDROCK: "0" })).synced).toBe(true);
+
+    const keyed = await another(async ({ home }) => {
+      const json = JSON.parse(await readFile(join(home, ".claude.json"), "utf8"));
+      await writeFile(join(home, ".claude.json"), JSON.stringify({ ...json, oauthAccount: undefined }));
+    });
+    expect(await account(keyed.home)).toEqual(other);
+
+    const waiting = await another(async ({ home }) => {
+      await rm(join(home, ".claude", "skills", "synced"), { recursive: true });
+      await rm(join(home, ".claude", "plugins", "synced"), { recursive: true });
+    });
+    expect(await account(waiting.home)).toEqual({ signIn: "claude-ai", synced: false, items: [] });
+  });
+
   it("reports only the project it is run in with --project, under that name, and refuses a name with no letter or digit, or one given outside a project", async () => {
     const named = await run(["sync", "--dry-run", "--project", "Work"], { cwd: join(computer.project, ".claude"), env: env() });
     const payload = JSON.parse(named.stdout);
@@ -385,6 +422,7 @@ describe("skillcellar login and sync", () => {
     const first = await run(["sync"], { cwd: computer.project, env: env() });
     expect(first.code).toBe(0);
     expect(first.stdout).toContain("Synced Laptop, globally and in 2 projects: 3 skills, 3 plugins, 6 MCP servers, 7 memory files, 3 agents. Since the last sync: 22 new.");
+    expect(first.stdout).toContain("From your claude.ai account, listed apart: 1 skill and 1 plugin.");
     expect(first.stderr).toContain("Left out notes: your project notes-laptop is a project with a git remote");
     expect(received).toHaveLength(1);
     expect(received[0]).toMatchObject({ device: LAPTOP.id, complete: true });
