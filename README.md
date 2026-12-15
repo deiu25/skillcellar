@@ -1,10 +1,39 @@
 # skillcellar
 
+Your computers each grow their own Claude Code setup. [SkillCellar](https://skillcellar.com) puts two of them side by side and shows which one is missing what, and you copy only what you choose. This CLI is the part that runs on your computers.
+
+1. Create an API key for each computer at https://skillcellar.com/dashboard/keys. On each one, run `npx skillcellar login`, paste its key, then run `npx skillcellar sync`.
+2. On the site, open two computers side by side. Each item is the same on both, different, on one only, or can't be compared.
+3. Run `npx skillcellar backup --repo <you>/claude-backup` on the computer you copy from, where the repository is a private GitHub repository you created. Pick what to copy on the site, then run `npx skillcellar restore` on the other computer.
+
+`sync` sends each item's name with a hash or version, the repository a skill or plugin comes from, and the command or address of each MCP server. It never sends a file's contents. To read the list before you have an account, run `npx skillcellar sync --dry-run`: it prints what a sync would send and sends nothing.
+
+## Connect a computer
+
 Keeps your [SkillCellar](https://skillcellar.com) library's list of what a computer has for Claude Code, globally and in every project: skills, plugins, MCP servers, memory files and agents, by name and hash. It also hands Claude Code the tasks you queue for that computer on the site, lists what the catalog has that fits a project, applies playbooks, backs the computer up to a private GitHub repository you own, restores another computer's backup, and tells you which of its skills and plugins are outdated. Node 20 or later, no dependencies; `backup` and `restore` need git. Run it with `npx skillcellar <command>`, or install it with `npm install -g skillcellar`. In Windows PowerShell, where running scripts is disabled, `npx` stops with "npx.ps1 cannot be loaded": run `npx.cmd skillcellar <command>` instead.
 
 1. Create an API key at https://skillcellar.com/dashboard/keys, one per computer.
 2. `npx skillcellar login`: paste the key, then choose which of your devices this computer is, or name a new one. `--device <name>` chooses without asking. It then offers to install the skillcellar skill for Claude Code, in `~/.claude/skills/skillcellar`, and asks, once, whether to report each project's technologies (see [Technologies](#technologies)).
 3. `npx skillcellar sync`: reports the whole computer in one request: what it has globally, then every project Claude Code knows, and every clone a restore wrote into. Each sync replaces what the last one reported from this computer, so a project you deleted, or one Claude Code no longer lists, leaves this computer's list on the site, and the site once no computer has anything in it; marks you once made by hand on the site stay. `--project <name>`, run inside a project's folder, reports only that project (every checkout of it Claude Code knows) and global, under that name, and leaves the others as they are. `--dry-run` prints what would be sent and sends nothing. The site then closes the tasks it finds done, and the sync lists them. A sync at a terminal asks about technologies if `login` did not.
+
+## What follows you to another computer
+
+Sign in to Claude Code with your claude.ai account on a second computer and part of your setup comes along. The rest stays where you set it up.
+
+Your account brings:
+
+1. The skills and plugins turned on in your claude.ai account (Claude Code 2.1.275 and later).
+2. The remote MCP servers you add there as connectors.
+
+Each computer keeps to itself, apart from what you commit to a project's git:
+
+3. The skills you install on it.
+4. `CLAUDE.md`, rules and memory.
+5. Settings and hooks.
+6. MCP servers you add locally.
+7. Whatever you set up inside a project.
+
+So a skill you install on one computer is missing on the other until you install it there too. SkillCellar puts two of your computers side by side and shows which one is missing what.
 
 ## Tasks
 
