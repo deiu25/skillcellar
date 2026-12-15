@@ -155,6 +155,11 @@ describe("skillcellar sync --dry-run", () => {
     // A folder with no git remote, which Claude Code knows only from a session, is this computer's own.
     expect(notes).toMatchObject({ scope: "project", project: { name: "notes", repo: null, remote: false } });
     expect(names(notes)).toEqual(["memory:CLAUDE.md"]);
+
+    // After the payload, counts alone: no project's name, so the line can be shown to anyone.
+    const counts = stderr.trim().split("\n").at(-1);
+    expect(counts).toBe("Not sent. A sync would report, globally and in 2 projects: 3 skills, 3 plugins, 6 MCP servers, 7 memory files, 3 agents.");
+    expect(stdout).not.toContain("Not sent.");
   });
 
   it("marks the project files its git tracks, which a clone brings and a backup leaves out", async () => {

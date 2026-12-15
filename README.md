@@ -6,7 +6,7 @@ Your computers each grow their own Claude Code setup. [SkillCellar](https://skil
 2. On the site, open two computers side by side. Each item is the same on both, different, on one only, or can't be compared.
 3. Run `npx skillcellar backup --repo <you>/claude-backup` on the computer you copy from, where the repository is a private GitHub repository you created. Pick what to copy on the site, then run `npx skillcellar restore` on the other computer.
 
-`sync` sends each item's name with a hash or version, the repository a skill or plugin comes from, and the command or address of each MCP server. It never sends a file's contents. To read the list before you have an account, run `npx skillcellar sync --dry-run`: it prints what a sync would send and sends nothing.
+`sync` sends each item's name with a hash or version, the repository a skill or plugin comes from, and the command or address of each MCP server. It never sends a file's contents. To read the list before you have an account, run `npx skillcellar sync --dry-run`: it prints what a sync would send and sends nothing. Its last line only counts what a sync would report, by kind, with no project names or server addresses, so you can show that line to anyone.
 
 ## Connect a computer
 

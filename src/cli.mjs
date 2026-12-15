@@ -221,13 +221,18 @@ const KINDS = [
   ["agent", "agent"],
 ];
 
-/** One line on what a sync reported and changed. */
-function summary(payload, result, deviceName, whole) {
+/** What a payload holds by kind ("3 skills, 1 plugin"), or "nothing installed". */
+function kindCounts(payload) {
   const items = payload.places.flatMap((place) => place.items);
   const counts = KINDS.flatMap(([kind, word]) => {
     const n = items.filter((item) => item.kind === kind).length;
     return n ? [plural(n, word)] : [];
   });
+  return counts.join(", ") || "nothing installed";
+}
+
+/** One line on what a sync reported and changed. */
+function summary(payload, result, deviceName, whole) {
   const projects = whole ? plural(result.projects.length, "project") : (result.projects[0] ?? "no project");
   const changes = [result.added && `${result.added} new`, result.removed && `${result.removed} no longer there`].filter(Boolean);
   const manual =
@@ -236,7 +241,7 @@ function summary(payload, result, deviceName, whole) {
       : result.skipped
         ? ` ${result.skipped} were marked by hand already; those marks stay as they are.`
         : "";
-  return `Synced ${deviceName}, globally and in ${projects}: ${counts.join(", ") || "nothing installed"}.${changes.length ? ` Since the last sync: ${changes.join(", ")}.` : ""}${manual}`;
+  return `Synced ${deviceName}, globally and in ${projects}: ${kindCounts(payload)}.${changes.length ? ` Since the last sync: ${changes.join(", ")}.` : ""}${manual}`;
 }
 
 /** One line on what the computer has from its claude.ai account, or why it has nothing. */
@@ -380,6 +385,10 @@ async function sync(flags, print, warn) {
   if (dryRun) {
     if (!device) warn("Not signed in: the device is filled in once you run skillcellar login.");
     print(JSON.stringify(payload, null, 2));
+    // Counts alone, without a project's name or a server's address, so this line is safe to show;
+    // on stderr, so the JSON on stdout still pipes into a parser.
+    const projects = payload.places.filter((place) => place.scope === "project" && place.items.length).length;
+    warn(`Not sent. A sync would report, globally and in ${plural(projects, "project")}: ${kindCounts(payload)}.`);
     return;
   }
   const result = await call(site, config.key, "POST", "/api/v1/sync", payload, VERSION);
