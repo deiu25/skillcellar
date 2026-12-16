@@ -1,6 +1,6 @@
 {
   "name": "skillcellar",
-  "version": "0.10.0",
+  "version": "0.11.0",
   "description": "Compare your Claude Code setup across computers. This CLI tells SkillCellar which skills, plugins, MCP servers, memory files and agents each computer has, without sending a file's contents, so you can see which computer is missing what.",
   "keywords": [
     "claude-code",
